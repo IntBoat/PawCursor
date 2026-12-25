@@ -1,0 +1,294 @@
+use crate::follower::{Follower, MouseSample};
+use crate::model::{Animal, Model, Pattern, Settings, Style};
+use crate::pose::{Act, Animator, build_rig};
+use glam::Vec2;
+
+fn sample(p: Vec2) -> MouseSample {
+    MouseSample { p, ..Default::default() }
+}
+
+pub fn run() -> bool {
+    let mut ok = true;
+    let check = |name: &str, cond: bool, ok: &mut bool| {
+        println!("{} {}", if cond { "PASS" } else { "FAIL" }, name);
+        if !cond { *ok = false; }
+    };
+
+    check("builtins=12", Style::builtins().len() == 12, &mut ok);
+    check("patterns=6", Pattern::ALL.len() == 6, &mut ok);
+    check("animals=6", Animal::ALL.len() == 6, &mut ok);
+    check("acts=16", Act::ALL.len() == 16, &mut ok);
+    check("hex roundtrip", crate::model::colorref_to_hex(crate::model::hex_to_colorref("E5B437")) == "E5B437", &mut ok);
+    check("defaults", Settings::default().size == 72.0 && Settings::default().enabled && !Settings::default().hide_typing && !Settings::default().follow_caret, &mut ok);
+
+    let mut m = Model::load();
+    m.select("midnight");
+    let before = m.current().clone();
+    m.edit(|s| { s.name = "Test".into(); s.fur = "FF0000".into(); });
+    check("edit clones builtin", m.current().name == "Test" && m.current().id != before.id, &mut ok);
+    m.select("midnight");
+    check("select builtin", m.current().id == "midnight", &mut ok);
+    let r = Style::random();
+    check("random valid", Animal::ALL.contains(&r.animal) && r.fur.len() == 6, &mut ok);
+
+    let mut a = Animator::default();
+    a.play(Act::Fall, true);
+    check("fall duration", Act::Fall.duration() == Some(3.6), &mut ok);
+    for _ in 0..300 { a.step(1.0 / 60.0); }
+    check("fall finishes", a.finished(), &mut ok);
+    a.play(Act::Idle, true);
+    for _ in 0..120 { a.step(1.0 / 60.0); }
+    check("idle pose finite", a.pose.head.iter().all(|v| v.is_finite()), &mut ok);
+
+    let style = &Style::builtins()[0];
+    let rig = build_rig(a.pose, style, -2.3, a.eyes(), -1.0, 1.0, 0.0);
+    check("rig prims", !rig.prims.is_empty() && rig.prims.len() <= 100, &mut ok);
+    check("idle no spinner", rig.u.p2[1] < 0.0, &mut ok);
+    let mut both = Animator::default();
+    both.play(Act::BothPaws, true);
+    for _ in 0..12 { both.step(1.0 / 60.0); }
+    check("both paws lift", both.pose.fl[2] > 46.0 && both.pose.fr[2] > 46.0 && both.pose.fl[1] > 26.0 && both.pose.fr[1] < -26.0 && both.t < 0.26, &mut ok);
+    both.seek(0.32);
+    check("both paws slap", both.pose.fl[2] < 8.0 && both.pose.squash < -0.1, &mut ok);
+    both.held = true;
+    both.play(Act::BothPaws, true);
+    for _ in 0..36 { both.step(1.0 / 60.0); }
+    check("both paws hold recovers", both.t > 0.40 && both.pose.fl[2] < 20.0, &mut ok);
+
+    let mut f = Follower::default();
+    f.jump(Vec2::new(400.0, 400.0));
+    for _ in 0..60 { f.step(1.0 / 60.0, sample(Vec2::new(400.0, 400.0))); }
+    check("follower settles", f.pos.distance(Vec2::new(400.0, 400.0)) < 60.0, &mut ok);
+    let mut click = sample(Vec2::new(400.0, 400.0));
+    click.left_clicks = 1;
+    f.step(1.0 / 60.0, click);
+    check("click -> LeftPaw", f.anim.act == Act::LeftPaw, &mut ok);
+    let mut mid = Follower::default();
+    mid.jump(Vec2::new(400.0, 400.0));
+    let mut middle = sample(Vec2::new(400.0, 400.0));
+    middle.other_clicks = 1;
+    mid.step(1.0 / 60.0, middle);
+    check("middle -> BothPaws", mid.anim.act == Act::BothPaws, &mut ok);
+    for _ in 0..6 { mid.step(1.0 / 60.0, sample(Vec2::new(400.0, 400.0))); }
+    mid.step(1.0 / 60.0, middle);
+    for _ in 0..8 { mid.step(1.0 / 60.0, sample(Vec2::new(400.0, 400.0))); }
+    check("middle combo slaps", mid.anim.act == Act::BothPaws && mid.anim.t > 0.26 && mid.anim.pose.fl[2] < 16.0, &mut ok);
+    let mut face = Follower::default();
+    face.jump(Vec2::new(400.0, 400.0));
+    face.anim.heading = -2.3;
+    let mut midface = sample(Vec2::new(400.0, 400.0));
+    midface.other_clicks = 1;
+    face.step(1.0 / 60.0, midface);
+    for _ in 0..10 { face.step(1.0 / 60.0, sample(Vec2::new(400.0, 400.0))); }
+    check("both paws keep heading", (face.anim.heading + 2.3).abs() < 0.45, &mut ok);
+    let mut chase = Follower::default();
+    chase.jump(Vec2::new(400.0, 400.0));
+    for i in 1..=10 {
+        chase.step(1.0 / 60.0, sample(Vec2::new(400.0 + i as f32 * 28.0, 400.0 + i as f32 * 28.0)));
+    }
+    let aim = chase.anim.heading;
+    for _ in 0..8 {
+        chase.step(1.0 / 60.0, sample(Vec2::new(680.0, 640.0)));
+    }
+    let to_x = 680.0 - chase.pos.x;
+    let to_y = 640.0 - chase.pos.y;
+    let want = (to_y / 0.62).atan2(to_x);
+    let mut gap = (chase.anim.heading - want).abs();
+    if gap > std::f32::consts::PI { gap = std::f32::consts::TAU - gap; }
+    check("chase faces target", gap < 0.55 && (chase.anim.heading - aim).abs() < 0.8, &mut ok);
+    let mut cap = Follower::default();
+    cap.jump(Vec2::new(400.0, 400.0));
+    let before = cap.pos;
+    cap.step(1.0 / 60.0, sample(Vec2::new(1200.0, 400.0)));
+    check("follow speed capped", cap.pos.distance(before) < 12.0, &mut ok);
+    let mut shake = Follower::default();
+    shake.jump(Vec2::new(400.0, 400.0));
+    shake.anim.play(Act::Fall, true);
+    let held = shake.pos;
+    for _ in 0..24 { shake.step(1.0 / 60.0, sample(Vec2::new(760.0, 400.0))); }
+    check("fall stays put", shake.pos.distance(held) < 1.0 && shake.anim.act == Act::Fall, &mut ok);
+    for _ in 0..220 { shake.step(1.0 / 60.0, sample(Vec2::new(760.0, 400.0))); }
+    check("fall then walks", shake.anim.act == Act::Walk, &mut ok);
+    let walked = shake.pos;
+    let mut saw_run = false;
+    for _ in 0..50 {
+        shake.step(1.0 / 60.0, sample(Vec2::new(760.0, 400.0)));
+        saw_run |= shake.anim.act == Act::Run;
+    }
+    check("fall catch up runs", saw_run && shake.pos.distance(walked) > 8.0, &mut ok);
+    let mut drag = Follower::default();
+    drag.jump(Vec2::new(400.0, 400.0));
+    let mut click = sample(Vec2::new(400.0, 400.0));
+    click.left_clicks = 1;
+    drag.step(1.0 / 60.0, click);
+    let mut press = sample(Vec2::new(400.0, 400.0));
+    press.left = true;
+    drag.step(1.0 / 60.0, press);
+    let mut hold = sample(Vec2::new(424.0, 400.0));
+    hold.left = true;
+    for _ in 0..30 { drag.step(1.0 / 60.0, hold); }
+    check("left drag -> Drag", drag.anim.act == Act::Drag, &mut ok);
+    let mut hold = Follower::default();
+    hold.jump(Vec2::new(400.0, 400.0));
+    let mut tap = sample(Vec2::new(400.0, 400.0));
+    tap.left = true;
+    tap.left_clicks = 1;
+    hold.step(1.0 / 60.0, tap);
+    let mut pressed = sample(Vec2::new(400.0, 400.0));
+    pressed.left = true;
+    for _ in 0..40 { hold.step(1.0 / 60.0, pressed); }
+    check("hold -> Drag", hold.anim.act == Act::Drag, &mut ok);
+    let mut arrive = Follower::default();
+    arrive.jump(Vec2::new(400.0, 400.0));
+    for i in 1..=12 {
+        arrive.step(1.0 / 60.0, sample(Vec2::new(400.0 + i as f32 * 36.0, 400.0)));
+    }
+    let stop = sample(Vec2::new(832.0, 400.0));
+    for _ in 0..24 { arrive.step(1.0 / 60.0, stop); }
+    check("stop keeps running", arrive.gap > 40.0 && arrive.anim.act == Act::Run, &mut ok);
+    for _ in 0..240 { arrive.step(1.0 / 60.0, stop); }
+    check("arrive then stop run", arrive.gap < 50.0 && arrive.anim.act != Act::Run, &mut ok);
+    let mut rdrag = Follower::default();
+    rdrag.jump(Vec2::new(400.0, 400.0));
+    let mut right = sample(Vec2::new(400.0, 400.0));
+    right.right = true;
+    right.right_clicks = 1;
+    rdrag.step(1.0 / 60.0, right);
+    let mut rhold = sample(Vec2::new(424.0, 400.0));
+    rhold.right = true;
+    for _ in 0..30 { rdrag.step(1.0 / 60.0, rhold); }
+    check("right hold -> Drag", rdrag.anim.act == Act::Drag, &mut ok);
+    let mut g = Follower::default(); g.allow_sleep = true;
+    g.jump(Vec2::new(400.0, 400.0));
+    for _ in 0..(41 * 60) { g.step(1.0 / 60.0, sample(Vec2::new(400.0, 400.0))); }
+    check("idle 41s -> Sleep", g.anim.act == Act::Sleep, &mut ok);
+
+    let mut v = Follower::default(); v.jump(Vec2::new(400.0, 400.0));
+    let mut quiet = sample(Vec2::new(400.0, 400.0)); quiet.volume = Some(0.3);
+    v.step(1.0 / 60.0, quiet);
+    check("quiet volume no meow", v.anim.act != Act::Meow, &mut ok);
+    let mut loud = sample(Vec2::new(400.0, 400.0)); loud.volume = Some(0.9);
+    v.step(1.0 / 60.0, loud);
+    check("loud volume meow", v.anim.act == Act::Meow, &mut ok);
+
+    let mut rev = Follower::default();
+    rev.jump(Vec2::new(400.0, 400.0));
+    for i in 1..=36 {
+        rev.step(1.0 / 60.0, sample(Vec2::new(400.0, 400.0 - i as f32 * 10.0)));
+    }
+    check("walk down faces down", rev.anim.heading.sin() < -0.3, &mut ok);
+    for i in 1..=36 {
+        rev.step(1.0 / 60.0, sample(Vec2::new(400.0, 40.0 + i as f32 * 10.0)));
+    }
+    check("reverse up faces up", rev.anim.heading.sin() > 0.3, &mut ok);
+
+    let fg = windows::Win32::Foundation::RECT { left: 409, top: 256, right: 1772, bottom: 1286 };
+    check("caret fits in window", crate::platform::caret_fits(1321, 403, 4, 39, fg), &mut ok);
+    check("caret rejects off window", !crate::platform::caret_fits(1321, 1800, 4, 39, fg), &mut ok);
+    let work = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
+    let (ax, ay) = crate::platform::beside_caret(1321, 403, 4, 39, 260, 239, work);
+    check("aside sits beside caret", ax >= 1321 + 4 + 28 && ay + 239 > 403 && ay < 403 + 39, &mut ok);
+    let left = windows::Win32::Foundation::RECT { left: -3840, top: 0, right: 0, bottom: 2160 };
+    let (lx, ly) = crate::platform::beside_caret(-1698, 1684, 1, 30, 260, 239, left);
+    check("aside stays on caret monitor", lx >= -3840 && lx + 260 <= 0 && ly >= 0 && ly + 239 <= 2160, &mut ok);
+    let (rx, _) = crate::platform::beside_caret(3700, 400, 2, 24, 260, 239, work);
+    check("aside flips left near edge", rx + 260 <= 3700 - 28, &mut ok);
+    let (wx, wy) = crate::platform::aside_spot(fg, work, 260, 239, 1600, 600, Some((1321, 403, 4, 39)));
+    check("rest leaves window", !crate::platform::rect_overlaps(wx, wy, 260, 239, fg) && wx == fg.right, &mut ok);
+    let snapped = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1800, bottom: 2160 };
+    let (sx, sy) = crate::platform::aside_spot(snapped, work, 260, 239, 100, 600, None);
+    check("rest skips tight edge", !crate::platform::rect_overlaps(sx, sy, 260, 239, snapped) && sx == snapped.right, &mut ok);
+    let (fx, fy) = crate::platform::aside_spot(work, work, 260, 239, 200, 200, Some((120, 140, 2, 24)));
+    check("fullscreen flees caret", !crate::platform::rect_blocks_caret(fx, fy, 260, 239, (120, 140, 2, 24)) && fx == work.right - 260 && fy == work.bottom - 239, &mut ok);
+    check("blocks caret detects hit", crate::platform::rect_blocks_caret(fx, fy, 260, 239, (fx + 40, fy + 40, 2, 24)), &mut ok);
+    let (nx, ny) = crate::platform::aside_spot(work, work, 260, 239, fx + 130, fy + 120, Some((fx + 40, fy + 40, 2, 24)));
+    check("blocked rest moves away", (nx, ny) != (fx, fy) && !crate::platform::rect_blocks_caret(nx, ny, 260, 239, (fx + 40, fy + 40, 2, 24)), &mut ok);
+    let mut rest_f = Follower::default();
+    rest_f.jump(Vec2::new(400.0, 400.0));
+    let mut rs = sample(Vec2::new(400.0, 400.0));
+    rs.park = true;
+    rs.rest = true;
+    for _ in 0..30 { rest_f.step(1.0 / 60.0, rs); }
+    check("rest sits still", rest_f.anim.act == Act::Sit && rest_f.pos.distance(Vec2::new(400.0, 400.0)) < 1.0, &mut ok);
+    check("outside side detects window vs fullscreen", crate::platform::has_outside_side(fg, work, 260, 239) && !crate::platform::has_outside_side(work, work, 260, 239), &mut ok);
+
+    // Drag hind-leg behavior: run only while moving, stop when held still.
+    let mut dstop = Follower::default();
+    dstop.jump(Vec2::new(400.0, 400.0));
+    let mut dpress = sample(Vec2::new(400.0, 400.0));
+    dpress.left = true;
+    dpress.left_clicks = 1;
+    dstop.step(1.0 / 60.0, dpress);
+    let mut dmove = sample(Vec2::new(400.0, 400.0));
+    dmove.left = true;
+    for i in 1..=30 {
+        dmove.p = Vec2::new(400.0 + i as f32 * 8.0, 400.0);
+        dstop.step(1.0 / 60.0, dmove);
+    }
+    let hl_moving_a = dstop.anim.pose.hl[0];
+    for i in 31..=38 {
+        dmove.p = Vec2::new(400.0 + i as f32 * 8.0, 400.0);
+        dstop.step(1.0 / 60.0, dmove);
+    }
+    let hl_moving_b = dstop.anim.pose.hl[0];
+    check("drag moving runs hind legs", dstop.anim.act == Act::Drag && dstop.anim.gait > 2.0 && (hl_moving_b - hl_moving_a).abs() > 1.0 && dstop.anim.pose.fl[0] > 28.0, &mut ok);
+    let mut dhold = sample(dmove.p);
+    dhold.left = true;
+    for _ in 0..40 { dstop.step(1.0 / 60.0, dhold); }
+    let hl_still_a = dstop.anim.pose.hl[0];
+    for _ in 0..20 { dstop.step(1.0 / 60.0, dhold); }
+    let hl_still_b = dstop.anim.pose.hl[0];
+    check("drag stopped halts hind legs", dstop.anim.act == Act::Drag && dstop.anim.gait == 0.0 && (hl_still_b - hl_still_a).abs() < 0.1 && dstop.anim.pose.fl[0] > 28.0, &mut ok);
+    dhold.p.x += 12.0;
+    dstop.step(1.0 / 60.0, dhold);
+    check("drag resumes hind legs on move", dstop.anim.act == Act::Drag && dstop.anim.gait > 2.0, &mut ok);
+
+    // Procedural sound synthesis: valid WAV header, non-silent signal, volume scaling.
+    let mut cues = vec![
+        crate::sound::Cue::Tap,
+        crate::sound::Cue::Tap2,
+        crate::sound::Cue::Roll,
+        crate::sound::Cue::Purr,
+        crate::sound::Cue::Fall,
+    ];
+    for a in Animal::ALL { cues.push(crate::sound::Cue::Voice(a)); }
+    let all_wav_ok = cues.iter().all(|&c| {
+        let w = crate::sound::synthesize(c, 0.5);
+        w.len() > 44 && &w[0..4] == b"RIFF" && &w[8..12] == b"WAVE" && w[44..].iter().any(|&b| b != 0)
+    });
+    let muted = crate::sound::synthesize(crate::sound::Cue::Tap, 0.0);
+    check("synth wav valid & scales volume", all_wav_ok && muted[44..].iter().all(|&b| b == 0), &mut ok);
+
+    let mut slow = Follower::default();
+    slow.jump(Vec2::new(400.0, 400.0));
+    for i in 1..=30 {
+        slow.step(1.0 / 60.0, sample(Vec2::new(400.0 + i as f32 * 2.0, 400.0)));
+    }
+    check("slow move walks", slow.anim.act == Act::Walk, &mut ok);
+    let win_b = windows::Win32::Foundation::RECT { left: 2100, top: 300, right: 3400, bottom: 1300 };
+    check("same window stays put", !crate::platform::need_aside_move(Some((wx, wy)), 100, 100, fg, work, 260, 239, Some((1321, 403, 4, 39))), &mut ok);
+    check("switch window A->B relocates", crate::platform::need_aside_move(Some((wx, wy)), 100, 200, win_b, work, 260, 239, None), &mut ok);
+
+    // Yarn physics: movement, wall bounce, and cat swat impulse
+    let mut yarn = crate::yarn::Yarn::new();
+    yarn.spawn_headless(100.0, 200.0, 600.0, 0.0);
+    let bounds = (0.0, 0.0, 400.0, 400.0);
+    let far = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+    yarn.step_physics(0.1, far, false, bounds);
+    let (yx1, _) = yarn.pos();
+    check("yarn moves on step", yx1 > 140.0, &mut ok);
+    for _ in 0..40 { yarn.step_physics(0.05, far, false, bounds); }
+    let (yxb, _) = yarn.pos();
+    check("yarn bounces inside bounds", (20.0..=380.0).contains(&yxb), &mut ok);
+    yarn.spawn_headless(200.0, 200.0, 0.0, 0.0);
+    yarn.bat(180.0, 200.0);
+    yarn.step_physics(0.1, far, false, bounds);
+    check("yarn bat launches away", yarn.pos().0 > 220.0, &mut ok);
+
+    // Autostart path parsing & StartupApproved bit check
+    check("parse_run_path strips quotes", crate::platform::parse_run_path("\"C:\\Program Files\\PawCursor\\PawCursor.exe\"") == "C:\\Program Files\\PawCursor\\PawCursor.exe", &mut ok);
+    check("startup_approved enabled/disabled", crate::platform::startup_approved_enabled(&[2, 0, 0, 0]) && !crate::platform::startup_approved_enabled(&[3, 0, 0, 0]), &mut ok);
+
+    println!("RESULT {}", if ok { "PASS" } else { "FAIL" });
+    ok
+}
