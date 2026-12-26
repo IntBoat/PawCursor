@@ -163,13 +163,59 @@ pub fn run() -> bool {
     for _ in 0..(41 * 60) { g.step(1.0 / 60.0, sample(Vec2::new(400.0, 400.0))); }
     check("idle 41s -> Sleep", g.anim.act == Act::Sleep, &mut ok);
 
-    let mut v = Follower::default(); v.jump(Vec2::new(400.0, 400.0));
-    let mut quiet = sample(Vec2::new(400.0, 400.0)); quiet.volume = Some(0.3);
-    v.step(1.0 / 60.0, quiet);
-    check("quiet volume no meow", v.anim.act != Act::Meow, &mut ok);
-    let mut loud = sample(Vec2::new(400.0, 400.0)); loud.volume = Some(0.9);
-    v.step(1.0 / 60.0, loud);
-    check("loud volume meow", v.anim.act == Act::Meow, &mut ok);
+    // Directional volume meow: both soft (0.0) and loud (1.0) trigger layered meow without stopping walk
+    let mut v = Follower::default();
+    v.jump(Vec2::new(400.0, 400.0));
+    let mut soft = sample(Vec2::new(400.0, 400.0));
+    soft.volume = Some(0.0);
+    v.step(1.0 / 60.0, soft);
+    check("soft volume triggers meow overlay", v.anim.meow_active() && v.meow_cue == Some(0.0) && v.anim.meow_loud() < 0.2, &mut ok);
+
+    let mut walk_meow = Follower::default();
+    walk_meow.jump(Vec2::new(400.0, 400.0));
+    for i in 1..=15 {
+        let mut s = sample(Vec2::new(400.0 + i as f32 * 6.0, 400.0));
+        if i == 10 { s.volume = Some(1.0); }
+        walk_meow.step(1.0 / 60.0, s);
+    }
+    check("meow overlays walk without freezing", walk_meow.anim.act == Act::Walk && walk_meow.anim.meow_active() && walk_meow.anim.meow_loud() > 0.8, &mut ok);
+
+    // Continuous volume repeat sustains meow near peak instead of restarting from 0
+    for _ in 0..35 { walk_meow.step(1.0 / 60.0, sample(Vec2::new(490.0, 400.0))); }
+    let mut hold_vol = sample(Vec2::new(490.0, 400.0));
+    hold_vol.volume = Some(1.0);
+    walk_meow.step(1.0 / 60.0, hold_vol);
+    check("volume repeat sustains meow peak", walk_meow.anim.meow_active() && walk_meow.anim.meow_level() > 0.7, &mut ok);
+
+    // Decay-phase repeat jumps smoothly onto matching rising-edge envelope, and Happy eyes show above 0.3
+    let mut decay = Animator::default();
+    decay.trigger_meow(1.0);
+    for _ in 0..55 { decay.step(1.0 / 60.0); } // ~0.917s -> u ~= 0.833 (> 0.72)
+    let before_lvl = decay.meow_level();
+    decay.trigger_meow(1.0);
+    let after_lvl = decay.meow_level();
+    check(
+        "meow envelope matches web curve & decay repeat",
+        crate::pose::meow_envelope(0.03) < -0.15
+            && (crate::pose::meow_envelope(0.17) - 1.0).abs() < 1e-4
+            && crate::pose::meow_envelope(0.95).abs() < 1e-4
+            && (after_lvl - before_lvl).abs() < 0.08
+            && decay.eyes() == crate::pose::EyeMode::Happy,
+        &mut ok,
+    );
+
+    // Fall ignores volume meow; Sleep wakes on volume meow
+    let mut fall_v = Follower::default();
+    fall_v.anim.play(Act::Fall, true);
+    let mut loud_s = sample(Vec2::new(400.0, 400.0));
+    loud_s.volume = Some(1.0);
+    fall_v.step(1.0 / 60.0, loud_s);
+    check("fall ignores volume meow", !fall_v.anim.meow_active(), &mut ok);
+
+    let mut sleep_v = Follower::default();
+    sleep_v.anim.play(Act::Sleep, true);
+    sleep_v.step(1.0 / 60.0, loud_s);
+    check("sleep wakes on volume meow", sleep_v.anim.act != Act::Sleep && sleep_v.anim.meow_active(), &mut ok);
 
     let mut rev = Follower::default();
     rev.jump(Vec2::new(400.0, 400.0));
@@ -251,13 +297,31 @@ pub fn run() -> bool {
         crate::sound::Cue::Purr,
         crate::sound::Cue::Fall,
     ];
-    for a in Animal::ALL { cues.push(crate::sound::Cue::Voice(a)); }
+    for a in Animal::ALL {
+        cues.push(crate::sound::Cue::Voice(a, true));
+        cues.push(crate::sound::Cue::Voice(a, false));
+    }
     let all_wav_ok = cues.iter().all(|&c| {
         let w = crate::sound::synthesize(c, 0.5);
         w.len() > 44 && &w[0..4] == b"RIFF" && &w[8..12] == b"WAVE" && w[44..].iter().any(|&b| b != 0)
     });
     let muted = crate::sound::synthesize(crate::sound::Cue::Tap, 0.0);
-    check("synth wav valid & scales volume", all_wav_ok && muted[44..].iter().all(|&b| b == 0), &mut ok);
+    let peak = |w: &[u8]| -> i32 {
+        w[44..].as_chunks::<2>().0.iter().map(|&b| i16::from_le_bytes(b).unsigned_abs() as i32).max().unwrap_or(0)
+    };
+    let voice_levels_ok = Animal::ALL.iter().all(|&a| {
+        let loud = crate::sound::synthesize(crate::sound::Cue::Voice(a, true), 0.7);
+        let soft = crate::sound::synthesize(crate::sound::Cue::Voice(a, false), 0.7);
+        peak(&soft) < peak(&loud)
+    });
+    check(
+        "synth wav valid & scales volume",
+        all_wav_ok
+            && muted[44..].iter().all(|&b| b == 0)
+            && voice_levels_ok
+            && crate::sound::Cue::from_act(Act::Meow, Animal::Cat) == Some(crate::sound::Cue::Voice(Animal::Cat, true)),
+        &mut ok,
+    );
 
     let mut slow = Follower::default();
     slow.jump(Vec2::new(400.0, 400.0));
@@ -303,7 +367,11 @@ pub fn run() -> bool {
         "sound cooldown throttles rapid roll",
         !crate::sound::should_play(Some((crate::sound::Cue::Roll, t0)), crate::sound::Cue::Roll, t0 + std::time::Duration::from_millis(200))
             && crate::sound::should_play(Some((crate::sound::Cue::Roll, t0)), crate::sound::Cue::Roll, t0 + std::time::Duration::from_millis(500))
-            && crate::sound::should_play(Some((crate::sound::Cue::Roll, t0)), crate::sound::Cue::Tap, t0 + std::time::Duration::from_millis(10)),
+            && crate::sound::should_play(Some((crate::sound::Cue::Roll, t0)), crate::sound::Cue::Tap, t0 + std::time::Duration::from_millis(10))
+            && !crate::sound::should_play(Some((crate::sound::Cue::Voice(Animal::Cat, true), t0)), crate::sound::Cue::Voice(Animal::Cat, true), t0 + std::time::Duration::from_millis(400))
+            && crate::sound::should_play(Some((crate::sound::Cue::Voice(Animal::Cat, true), t0)), crate::sound::Cue::Voice(Animal::Cat, true), t0 + std::time::Duration::from_millis(560))
+            && !crate::sound::should_play(Some((crate::sound::Cue::Voice(Animal::Cat, false), t0)), crate::sound::Cue::Voice(Animal::Cat, false), t0 + std::time::Duration::from_millis(250))
+            && crate::sound::should_play(Some((crate::sound::Cue::Voice(Animal::Cat, false), t0)), crate::sound::Cue::Voice(Animal::Cat, false), t0 + std::time::Duration::from_millis(330)),
         &mut ok,
     );
     let mut scroller = Follower::default();
@@ -326,6 +394,320 @@ pub fn run() -> bool {
         let _hooks = crate::platform::Hooks::install();
     }
     check("dedicated hook thread lifecycle", true, &mut ok);
+
+    // Typing-key filter excludes volume, media, function, modifier, and nav keys while accepting letters/digits
+    check(
+        "typing_key excludes volume/media/fn keys",
+        !crate::platform::is_typing_key(0xAD) // VK_VOLUME_MUTE
+            && !crate::platform::is_typing_key(0xAE) // VK_VOLUME_DOWN
+            && !crate::platform::is_typing_key(0xAF) // VK_VOLUME_UP
+            && !crate::platform::is_typing_key(0xA6) // VK_BROWSER_BACK
+            && !crate::platform::is_typing_key(0xB3) // VK_MEDIA_PLAY_PAUSE
+            && !crate::platform::is_typing_key(0x74) // VK_F5
+            && !crate::platform::is_typing_key(0x10) // VK_SHIFT
+            && !crate::platform::is_typing_key(0x13) // VK_PAUSE
+            && !crate::platform::is_typing_key(0x24) // VK_HOME
+            && !crate::platform::is_typing_key(0x2C) // VK_SNAPSHOT
+            && !crate::platform::is_typing_key(0x2E) // VK_DELETE
+            && !crate::platform::is_typing_key(0x5B) // VK_LWIN
+            && crate::platform::is_typing_key(0x41) // 'A'
+            && crate::platform::is_typing_key(0x31) // '1'
+            && crate::platform::is_typing_key(0x20), // Space
+        &mut ok,
+    );
+    // WASAPI volume_state returns valid range when an audio endpoint exists (and hits cache on 2nd call)
+    let vol = crate::platform::volume_state();
+    let vol2 = crate::platform::volume_state();
+    println!("INFO volume_state={vol:?}");
+    let vol_ok = match (vol, vol2) {
+        (Some((v1, _muted1)), Some((v2, _muted2))) => {
+            (0.0..=1.0).contains(&v1) && (0.0..=1.0).contains(&v2)
+        }
+        (None, None) => true, // graceful degradation on headless machines without audio device
+        _ => false,
+    };
+    check("volume_state valid or graceful none", vol_ok, &mut ok);
+    check(
+        "volume_level matches volume_state",
+        crate::platform::volume_level().is_some() == vol.is_some(),
+        &mut ok,
+    );
+    let (vu, vd, vm) = crate::platform::take_volume_keys();
+    check("take_volume_keys drains cleanly", vu == 0 && vd == 0 && vm == 0, &mut ok);
+
+    // Volume key + WASAPI deduplication prevents double-triggering
+    check(
+        "wasapi_volume_event deduplicates after key and maps direction",
+        crate::platform::wasapi_volume_event(std::time::Duration::from_millis(100), (0.4, false), (0.5, false)).is_none()
+            && crate::platform::wasapi_volume_event(std::time::Duration::from_millis(400), (0.4, false), (0.5, false)) == Some(1.0)
+            && crate::platform::wasapi_volume_event(std::time::Duration::from_millis(400), (0.5, false), (0.4, false)) == Some(0.0)
+            && crate::platform::wasapi_volume_event(std::time::Duration::from_millis(400), (0.5, false), (0.5, true)) == Some(0.0)
+            && crate::platform::wasapi_volume_event(std::time::Duration::from_millis(400), (0.5, true), (0.5, false)) == Some(0.0)
+            && crate::platform::wasapi_volume_event(std::time::Duration::from_millis(400), (0.5, false), (0.502, false)).is_none(),
+        &mut ok,
+    );
+    // Bubble word formatting & monitor work-area clamping
+    check(
+        "format_meow_word adds bang only when loud",
+        crate::overlay::format_meow_word("MEOW", 1.0) == "MEOW!"
+            && crate::overlay::format_meow_word("MEOW!", 1.0) == "MEOW!"
+            && crate::overlay::format_meow_word("MEOW!", 0.0) == "MEOW"
+            && crate::overlay::format_meow_word("喵", 1.0) == "喵!"
+            && crate::overlay::format_meow_word("喵！", 0.0) == "喵"
+            && crate::overlay::format_meow_word("", 0.0) == "MEOW"
+            && crate::overlay::format_meow_word("!", 1.0) == "MEOW!",
+        &mut ok,
+    );
+    let wa = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+    let tiny = windows::Win32::Foundation::RECT { left: 10, top: 20, right: 100, bottom: 50 };
+    check(
+        "clamp_bubble_pos stays inside monitor work area",
+        crate::overlay::clamp_bubble_pos(-50, -30, 160, 48, wa) == (4, 4)
+            && crate::overlay::clamp_bubble_pos(1850, 1020, 160, 48, wa) == (1756, 988)
+            && crate::overlay::clamp_bubble_pos(0, 0, 160, 48, tiny) == (14, 24),
+        &mut ok,
+    );
+
+    // Custom slider coordinate-to-value mapping
+    check(
+        "slider_value_from_x clamps and interpolates",
+        crate::studio::slider_value_from_x(0, 10, 110, 50, 150) == 50
+            && crate::studio::slider_value_from_x(60, 10, 110, 50, 150) == 100
+            && crate::studio::slider_value_from_x(200, 10, 110, 50, 150) == 150,
+        &mut ok,
+    );
+
+    // Collar bell uniform flag enables gold coloring in shader
+    let mut collared = crate::model::Style::builtins()[0].clone();
+    collared.accessory = crate::model::Accessory::Collar;
+    let rig_collar = build_rig(crate::pose::Pose::default(), &collared, -1.5, crate::pose::EyeMode::Open, -1.0, 0.0, 1.0);
+    let mut santa = collared.clone();
+    santa.accessory = crate::model::Accessory::Santa;
+    let rig_santa = build_rig(crate::pose::Pose::default(), &santa, -1.5, crate::pose::EyeMode::Open, -1.0, 0.0, 1.0);
+    check("collar sets gold bell uniform", rig_collar.u.p3[3] == 1.0 && rig_santa.u.p3[3] == 0.0, &mut ok);
+
+    // Accent hearts (Purr) and stars (Fall) FX render visible non-zero pixels
+    let mut fx_renderer = crate::render::Renderer::new();
+
+    // Bunny + Collar must keep the fluffy tail bright white (Part::White = 11) and render the bell gold (Part::Bell = 13)
+    {
+        let mut bunny = crate::model::Style::builtins()[0].clone();
+        bunny.animal = Animal::Bunny;
+        bunny.pattern = Pattern::Solid;
+        bunny.accessory = crate::model::Accessory::Collar;
+        bunny.fur = "556677".into();
+        bunny.fur2 = "445566".into();
+        bunny.inner = "AA7788".into();
+        bunny.eye = "223344".into();
+        bunny.pupil = "111111".into();
+        bunny.outline = "111111".into();
+        bunny.accessory_color = "CC3344".into();
+        bunny.nose = false;
+        let rig_bunny = build_rig(
+            crate::pose::Pose::default(),
+            &bunny,
+            -0.4,
+            crate::pose::EyeMode::Closed,
+            -1.0,
+            0.0,
+            0.0,
+        );
+        let tail_white_prims = rig_bunny.prims.iter().filter(|p| p.info[0] == 11.0).count();
+        let bell_prims = rig_bunny.prims.iter().filter(|p| p.info[0] == 13.0).count();
+        let drew_bunny = fx_renderer.draw(&rig_bunny.prims, &rig_bunny.u, 240, 220, 1.0);
+        let white_tail_px = fx_renderer
+            .pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 200 && p[2] > 210 && p[1] > 210 && p[0] > 210)
+            .count();
+        let gold_bell_px = fx_renderer
+            .pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 200 && p[2] > 190 && p[1] > 140 && p[0] < 100)
+            .count();
+        println!("INFO bunny_collar tail_white_prims={tail_white_prims} bell_prims={bell_prims} white_tail_px={white_tail_px} gold_bell_px={gold_bell_px}");
+        check(
+            "bunny collar keeps white tail and gold bell",
+            drew_bunny && tail_white_prims == 1 && bell_prims == 1 && white_tail_px > 20 && gold_bell_px > 10,
+            &mut ok,
+        );
+    }
+    let empty_u = crate::pose::Uniforms::default();
+    let head_xy = Vec2::new(120.0, 110.0);
+    let count_fx = |px: &[u8]| -> (usize, usize, usize, usize) {
+        let mut lit = 0usize;
+        let mut red_dom = 0usize;
+        let mut blue_dom = 0usize;
+        let mut white_rim = 0usize;
+        for c in px.as_chunks::<4>().0 {
+            if c[3] > 0 {
+                lit += 1;
+                if c[2] > c[0].saturating_add(40) { red_dom += 1; }
+                if c[0] > c[2].saturating_add(40) { blue_dom += 1; }
+                if c[0] > 200 && c[1] > 200 && c[2] > 200 { white_rim += 1; }
+            }
+        }
+        (lit, red_dom, blue_dom, white_rim)
+    };
+    let d1 = fx_renderer.draw(&[], &empty_u, 240, 220, 1.0);
+    fx_renderer.draw_fx(Act::Idle, 1.0, 1.0, head_xy, "FF3366", 1.0);
+    let (idle_lit, _, _, _) = count_fx(fx_renderer.pixels());
+    fx_renderer.draw_fx(Act::Purr, 1.0, 1.0, head_xy, "FF3366", 1.0);
+    let (purr_lit, purr_red, _, purr_white) = count_fx(fx_renderer.pixels());
+    let d2 = fx_renderer.draw(&[], &empty_u, 240, 220, 1.0);
+    fx_renderer.draw_fx(Act::Fall, 1.2, 1.2, head_xy, "33CCFF", 1.0);
+    let (fall_lit, _, fall_blue, fall_white) = count_fx(fx_renderer.pixels());
+    let zero_draw = fx_renderer.draw(&[], &empty_u, 0, 0, 1.0);
+    check(
+        "draw_fx renders purr hearts and fall stars",
+        d1 && d2 && !zero_draw
+            && idle_lit == 0
+            && purr_lit > 40
+            && purr_red > 15
+            && purr_white > 10
+            && fall_lit > 40
+            && fall_blue > 15
+            && fall_white > 10,
+        &mut ok,
+    );
+
+    // Pointer mode state machine restores Normal whenever disabled, Studio open, or menu open
+    check(
+        "desired_pointer_mode respects safety guards",
+        crate::platform::desired_pointer_mode(true, true, false, false, false) == crate::platform::PointerMode::Hidden
+            && crate::platform::desired_pointer_mode(true, true, true, false, false) == crate::platform::PointerMode::Dot
+            && crate::platform::desired_pointer_mode(true, false, true, false, false) == crate::platform::PointerMode::Normal
+            && crate::platform::desired_pointer_mode(false, true, true, false, false) == crate::platform::PointerMode::Normal
+            && crate::platform::desired_pointer_mode(true, true, true, true, false) == crate::platform::PointerMode::Normal
+            && crate::platform::desired_pointer_mode(true, true, true, false, true) == crate::platform::PointerMode::Normal,
+        &mut ok,
+    );
+
+    // Cursor bitmap pixels, handle creation/destruction, and guard drop safety (no SetSystemCursor)
+    let (hidden_px, hidden_mask) = crate::platform::dot_cursor_pixels(false);
+    let (dot_px, dot_mask) = crate::platform::dot_cursor_pixels(true);
+    let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 32 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let mask_bit = |m: &[u8], x: usize, y: usize| -> bool {
+        (m[y * 4 + x / 8] & (0x80 >> (x & 7))) != 0
+    };
+    let center = px_at(&dot_px, 16, 16);
+    let halo = px_at(&dot_px, 16, 11);
+    let corner = px_at(&dot_px, 0, 0);
+    let handles_ok = match (crate::platform::create_dot_cursor(false), crate::platform::create_dot_cursor(true)) {
+        (Some(h_hidden), Some(h_dot)) => unsafe {
+            let valid = !h_hidden.0.is_null() && !h_dot.0.is_null();
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyCursor(h_hidden);
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyCursor(h_dot);
+            valid
+        },
+        (h1, h2) => unsafe {
+            if let Some(h) = h1 { let _ = windows::Win32::UI::WindowsAndMessaging::DestroyCursor(h); }
+            if let Some(h) = h2 { let _ = windows::Win32::UI::WindowsAndMessaging::DestroyCursor(h); }
+            false
+        },
+    };
+    {
+        let mut guard = crate::platform::SystemCursorGuard::new();
+        guard.sync(crate::platform::PointerMode::Normal);
+        guard.restore();
+    }
+    check(
+        "dot cursor bitmap & guard drop safety",
+        hidden_px.iter().all(|&b| b == 0)
+            && hidden_mask.iter().all(|&b| b == 0xFF)
+            && center[3] == 255 && center[0] < 64 && center[1] < 64 && center[2] < 64
+            && halo[3] > 180 && halo[0] > 180 && halo[1] > 180 && halo[2] > 180
+            && corner == [0, 0, 0, 0]
+            && !mask_bit(&dot_mask, 16, 16)
+            && mask_bit(&dot_mask, 0, 0)
+            && handles_ok,
+        &mut ok,
+    );
+
+    // Animal::Picture (emoji sticker) renders non-empty premultiplied pixels
+    {
+        let mut r = crate::render::Renderer::new();
+        let ribbit = crate::model::Style::builtins().iter().find(|s| s.animal == Animal::Picture).unwrap();
+        let sd1 = r.draw_sticker(ribbit, crate::pose::Pose::default(), -1.5, 160, 148, 0.7);
+        let zero_sticker = r.draw_sticker(ribbit, crate::pose::Pose::default(), -1.5, 0, 0, 0.7);
+        let non_zero_alpha = r.pixels().as_chunks::<4>().0.iter().filter(|p| p[3] > 20).count();
+        let colored = r.pixels().as_chunks::<4>().0.iter().filter(|p| {
+            let maxc = p[0].max(p[1]).max(p[2]);
+            let minc = p[0].min(p[1]).min(p[2]);
+            p[3] > 200 && maxc.saturating_sub(minc) > 25
+        }).count();
+        let dark = r.pixels().as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[0] < 60 && p[1] < 60 && p[2] < 60).count();
+        let bright = r.pixels().as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[0] > 200 && p[1] > 200 && p[2] > 200).count();
+        println!("INFO sticker_emoji alpha={non_zero_alpha} colored={colored} dark={dark} bright={bright}");
+        check("picture emoji sticker renders pixels", sd1 && !zero_sticker && non_zero_alpha > 100, &mut ok);
+
+        // Also check WIC custom image decode + outline halo
+        let tmp_bmp = std::env::temp_dir().join(format!("pawcursor-selftest-{}.bmp", std::process::id()));
+        let mut bmp = Vec::with_capacity(54 + 4 * 4 * 4);
+        let file_size = (54 + 64) as u32;
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&file_size.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&4i32.to_le_bytes());
+        bmp.extend_from_slice(&(-4i32).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&64u32.to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 16]);
+        for _ in 0..16 {
+            bmp.extend_from_slice(&[0x33, 0xCC, 0xFF, 0xFF]); // bright orange-gold BGRA
+        }
+        let wrote = std::fs::write(&tmp_bmp, &bmp).is_ok();
+        let mut custom = ribbit.clone();
+        custom.image_file = Some(tmp_bmp.to_string_lossy().into_owned());
+        custom.outline = "0000FF".into();
+        custom.outline_width = 1.0;
+        let sd2 = r.draw_sticker(&custom, crate::pose::Pose::default(), -1.5, 160, 148, 0.7);
+        let _ = std::fs::remove_file(&tmp_bmp);
+        let orange_px = r.pixels().as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[2] > 220 && p[1] > 160 && p[0] < 90).count();
+        let blue_halo = r.pixels().as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[0] > 220 && p[2] < 40).count();
+        check("picture WIC image decodes with outline halo", wrote && sd2 && orange_px > 500 && blue_halo > 200, &mut ok);
+    }
+
+    // Irregular dual-monitor yarn clamping prevents entering dead-space corner while allowing shared-edge crossing
+    let mons = [(0.0, 0.0, 1920.0, 1080.0), (1920.0, 300.0, 3200.0, 1080.0)];
+    // Ball tries to enter dead zone at x=1950, y=100 (above monitor 2's top=300)
+    let (cx1, cy1, cvx1, _cvy1) = crate::yarn::clamp_to_monitors(1950.0, 100.0, 200.0, 0.0, 20.0, &mons);
+    check("yarn blocked from multi-monitor dead space", cx1 <= 1900.0 && cvx1 <= 0.0 && (20.0..=1060.0).contains(&cy1), &mut ok);
+    // Ball crosses shared edge at x=1950, y=600 (valid on monitor 2)
+    let (cx2, cy2, cvx2, _cvy2) = crate::yarn::clamp_to_monitors(1950.0, 600.0, 200.0, 0.0, 20.0, &mons);
+    check("yarn crosses shared monitor edge", (cx2 - 1950.0).abs() < 1.0 && (cy2 - 600.0).abs() < 1.0 && cvx2 > 0.0, &mut ok);
+    // Ball near exposed top-right of monitor 1 bounces instead of crossing into dead space above monitor 2
+    let (cx3, _cy3, cvx3, _cvy3) = crate::yarn::clamp_to_monitors(1910.0, 100.0, 200.0, 0.0, 20.0, &mons);
+    check("yarn bounces off exposed partial edge", cx3 <= 1900.0 && cvx3 < 0.0, &mut ok);
+    // Ball crossing seam itself from monitor 1 into monitor 2 stays unbounced
+    let (cx4, _cy4, cvx4, _cvy4) = crate::yarn::clamp_to_monitors(1910.0, 600.0, 200.0, 0.0, 20.0, &mons);
+    check("yarn passes smoothly across shared seam", (cx4 - 1910.0).abs() < 1.0 && cvx4 > 0.0, &mut ok);
+    // L-corner seam: ball center is beside M2 (y=305) but radius span [285, 325] overhangs exposed corner
+    let (cx5, cy5, cvx5, _cvy5) = crate::yarn::clamp_to_monitors(1915.0, 305.0, 200.0, 0.0, 20.0, &mons);
+    check("yarn blocked at L-corner seam overhang", cx5 <= 1900.0 && (cy5 - 305.0).abs() < 1e-6 && cvx5 < 0.0, &mut ok);
+    // Just below corner: full span [310, 350] is covered by M2 so ball crosses freely
+    let (cx6, cy6, cvx6, _cvy6) = crate::yarn::clamp_to_monitors(1915.0, 330.0, 200.0, 0.0, 20.0, &mons);
+    check("yarn clears L-corner seam when full span covered", (cx6 - 1915.0).abs() < 1.0 && (cy6 - 330.0).abs() < 1e-6 && cvx6 > 0.0, &mut ok);
+    // Side-by-side monitors: rolling along/past shared bottom bezel bounces vertically without hitting an invisible seam wall
+    let side_mons = [(0.0, 0.0, 1920.0, 1080.0), (1920.0, 0.0, 3200.0, 1080.0)];
+    let (cx7, cy7, cvx7, cvy7) = crate::yarn::clamp_to_monitors(1915.0, 1065.0, 200.0, 100.0, 20.0, &side_mons);
+    check("yarn glides across shared seam along bottom bezel", (cx7 - 1915.0).abs() < 1e-6 && (cy7 - 1060.0).abs() < 1e-6 && cvx7 > 0.0 && cvy7 < 0.0, &mut ok);
+    // monitor_rects returns valid display rectangles
+    let live_mons = crate::platform::monitor_rects();
+    check("monitor_rects non-empty valid rects", !live_mons.is_empty() && live_mons.iter().all(|rc| rc.right > rc.left && rc.bottom > rc.top), &mut ok);
+    // Healthy renderer reports no device lost
+    check("renderer healthy check_device_lost false", !fx_renderer.check_device_lost(), &mut ok);
 
     println!("RESULT {}", if ok { "PASS" } else { "FAIL" });
     ok

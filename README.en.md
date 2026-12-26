@@ -15,7 +15,7 @@
 ![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=flat-square&logo=windows&logoColor=white)
 ![Memory](https://img.shields.io/badge/Memory-~3.5%20MB%20RAM-10B981?style=flat-square)
 ![Single Binary](https://img.shields.io/badge/Packaging-Single%20Executable-2B8AE2?style=flat-square)
-![Version](https://img.shields.io/badge/Version-1.0.1-1E293B?style=flat-square)
+![Version](https://img.shields.io/badge/Version-1.1.0-1E293B?style=flat-square)
 
 <br />
 

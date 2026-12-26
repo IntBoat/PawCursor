@@ -4,10 +4,13 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread::JoinHandle;
 use windows::Win32::{
-    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM},
-    Media::Audio::{IMMDevice, IMMDeviceEnumerator, eConsole, eRender},
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Media::Audio::{IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender},
     Media::Audio::Endpoints::IAudioEndpointVolume,
-    System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
+    System::Com::{
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        CoUninitialize,
+    },
     System::LibraryLoader::GetModuleHandleW,
     System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_BINARY,
@@ -18,7 +21,11 @@ use windows::Win32::{
         CreateMutexW, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
         THREAD_PRIORITY_ABOVE_NORMAL,
     },
-    Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+    Graphics::Gdi::{
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, ClientToScreen, CreateBitmap, CreateDIBSection,
+        DIB_RGB_COLORS, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC,
+        HGDIOBJ, HMONITOR, MonitorFromPoint, ReleaseDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    },
     UI::HiDpi::{
         GetDpiForMonitor, SetProcessDpiAwarenessContext, MDT_EFFECTIVE_DPI,
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -26,10 +33,12 @@ use windows::Win32::{
     UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON},
     UI::Accessibility::{AccessibleObjectFromWindow, IAccessible},
     UI::WindowsAndMessaging::{
-        CallNextHookEx, FindWindowW, GetCursorInfo, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-        GetMessageW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, GWL_EXSTYLE, IsIconic,
+        CallNextHookEx, CreateIconIndirect, DestroyCursor, FindWindowW, GetCursorInfo,
+        GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongW,
+        GetWindowRect, GetWindowThreadProcessId, GWL_EXSTYLE, HCURSOR, ICONINFO, IsIconic,
         LoadCursorW, PeekMessageW, PostMessageW, PostThreadMessageW, CURSORINFO, GUITHREADINFO,
-        MSG, OBJID_CARET, PM_NOREMOVE, IDC_APPSTARTING, IDC_WAIT, SetWindowsHookExW,
+        MSG, OBJID_CARET, OCR_NORMAL, PM_NOREMOVE, IDC_APPSTARTING, IDC_WAIT, SPIF_SENDCHANGE,
+        SPI_SETCURSORS, SetSystemCursor, SetWindowsHookExW, SystemParametersInfoW,
         UnhookWindowsHookEx, WM_COMMAND, WM_QUIT, WS_EX_TOOLWINDOW, WH_KEYBOARD_LL, WH_MOUSE_LL,
         WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
         KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT,
@@ -43,6 +52,173 @@ pub static OTHER_CLICKS: AtomicI32 = AtomicI32::new(0);
 pub static SCROLL: AtomicI32 = AtomicI32::new(0);
 pub static KEYS: AtomicI32 = AtomicI32::new(0);
 pub static TRACK_KEYS: AtomicBool = AtomicBool::new(false);
+pub static VOL_UP: AtomicI32 = AtomicI32::new(0);
+pub static VOL_DOWN: AtomicI32 = AtomicI32::new(0);
+pub static VOL_MUTE: AtomicI32 = AtomicI32::new(0);
+static CURSOR_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PointerMode {
+    Normal,
+    Hidden,
+    Dot,
+}
+
+pub fn desired_pointer_mode(
+    enabled: bool,
+    hide_pointer: bool,
+    show_dot: bool,
+    studio_open: bool,
+    menu_open: bool,
+) -> PointerMode {
+    if !enabled || !hide_pointer || studio_open || menu_open {
+        PointerMode::Normal
+    } else if show_dot {
+        PointerMode::Dot
+    } else {
+        PointerMode::Hidden
+    }
+}
+
+/// Builds premultiplied BGRA pixel data and a 1-bpp AND mask for a 32x32 cursor.
+/// When `dot` is false all pixels are transparent with mask `0xFF`.
+/// When `dot` is true draws a 3.5px dark core with a 1.5px white halo centered at `(16, 16)`.
+pub fn dot_cursor_pixels(dot: bool) -> ([u8; 32 * 32 * 4], [u8; 32 * 4]) {
+    let mut px = [0u8; 32 * 32 * 4];
+    let mut mask = [0xFFu8; 32 * 4];
+    if !dot {
+        return (px, mask);
+    }
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let d = (x as f32 + 0.5 - 16.0).hypot(y as f32 + 0.5 - 16.0);
+            let outer_a = (5.0 + 0.5 - d).clamp(0.0, 1.0);
+            if outer_a <= 0.0 {
+                continue;
+            }
+            let core_a = (3.5 + 0.5 - d).clamp(0.0, 1.0);
+            let r = 255.0 * (1.0 - core_a) + 28.0 * core_a;
+            let g = 255.0 * (1.0 - core_a) + 28.0 * core_a;
+            let b = 255.0 * (1.0 - core_a) + 32.0 * core_a;
+            let i = (y * 32 + x) * 4;
+            px[i] = (b * outer_a).round() as u8;
+            px[i + 1] = (g * outer_a).round() as u8;
+            px[i + 2] = (r * outer_a).round() as u8;
+            px[i + 3] = (255.0 * outer_a).round() as u8;
+            mask[y * 4 + x / 8] &= !(0x80 >> (x & 7));
+        }
+    }
+    (px, mask)
+}
+
+pub fn create_dot_cursor(dot: bool) -> Option<HCURSOR> {
+    let (px, mask) = dot_cursor_pixels(dot);
+    unsafe {
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 32,
+                biHeight: -32,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hdc = GetDC(None);
+        let color = CreateDIBSection(Some(hdc), &bi, DIB_RGB_COLORS, &mut bits, None, 0);
+        let _ = ReleaseDC(None, hdc);
+        let Ok(color) = color else {
+            return None;
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(color.0));
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u8, px.len());
+        let mask_bmp = CreateBitmap(32, 32, 1, 1, Some(mask.as_ptr().cast()));
+        if mask_bmp.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(color.0));
+            return None;
+        }
+        let ii = ICONINFO {
+            fIcon: false.into(),
+            xHotspot: 16,
+            yHotspot: 16,
+            hbmMask: mask_bmp,
+            hbmColor: color,
+        };
+        let icon = CreateIconIndirect(&ii);
+        let _ = DeleteObject(HGDIOBJ(color.0));
+        let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
+        icon.ok().filter(|h| !h.0.is_null()).map(|h| HCURSOR(h.0))
+    }
+}
+
+/// Restores Windows default system cursors if this process has overridden `OCR_NORMAL`.
+pub fn restore_system_cursors() {
+    if !CURSOR_OVERRIDDEN.load(Ordering::Acquire) {
+        return;
+    }
+    let ok = unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, None, SPIF_SENDCHANGE).is_ok() };
+    if ok {
+        CURSOR_OVERRIDDEN.store(false, Ordering::Release);
+    }
+}
+
+pub struct SystemCursorGuard {
+    active: PointerMode,
+}
+
+impl SystemCursorGuard {
+    pub fn new() -> Self {
+        Self { active: PointerMode::Normal }
+    }
+
+    pub fn sync(&mut self, mode: PointerMode) {
+        if self.active != PointerMode::Normal && !CURSOR_OVERRIDDEN.load(Ordering::Acquire) {
+            self.active = PointerMode::Normal;
+        }
+        if mode == self.active {
+            return;
+        }
+        if mode == PointerMode::Normal {
+            self.restore();
+            return;
+        }
+        let Some(hcursor) = create_dot_cursor(mode == PointerMode::Dot) else {
+            return;
+        };
+        // SetSystemCursor takes ownership of hcursor on success; destroy only on failure.
+        let ok = unsafe { SetSystemCursor(hcursor, OCR_NORMAL).is_ok() };
+        if ok {
+            CURSOR_OVERRIDDEN.store(true, Ordering::Release);
+            self.active = mode;
+        } else {
+            unsafe { let _ = DestroyCursor(hcursor); }
+        }
+    }
+
+    pub fn restore(&mut self) {
+        if self.active == PointerMode::Normal && !CURSOR_OVERRIDDEN.load(Ordering::Acquire) {
+            return;
+        }
+        restore_system_cursors();
+        if !CURSOR_OVERRIDDEN.load(Ordering::Acquire) {
+            self.active = PointerMode::Normal;
+        }
+    }
+}
+
+impl Drop for SystemCursorGuard {
+    fn drop(&mut self) {
+        if self.active != PointerMode::Normal {
+            self.restore();
+        }
+    }
+}
 
 struct ComGuard(bool);
 impl Drop for ComGuard {
@@ -58,7 +234,7 @@ thread_local! {
     static BUSY_CURSORS: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
 }
 
-fn ensure_com_init() {
+pub fn ensure_com_init() {
     COM_INIT.with(|slot| {
         let mut guard = slot.borrow_mut();
         if guard.is_none() {
@@ -92,8 +268,26 @@ unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
+/// Returns true if the virtual-key code represents a typing key (excludes modifiers,
+/// function keys, navigation/system keys, and media/browser/volume keys).
+pub fn is_typing_key(vk: u32) -> bool {
+    !matches!(
+        vk,
+        0x10..=0x12
+            | 0x13
+            | 0x14
+            | 0x1B
+            | 0x21..=0x2E
+            | 0x5B..=0x5D
+            | 0x70..=0x87
+            | 0x90..=0x91
+            | 0xA0..=0xA5
+            | 0xA6..=0xB7
+    )
+}
+
 fn typing_key(vk: u32) -> bool {
-    if matches!(vk, 0x10 | 0x11 | 0x12 | 0x14 | 0x1B | 0x5B | 0x5C | 0x90 | 0x91 | 0xA0..=0xA5) {
+    if !is_typing_key(vk) {
         return false;
     }
     unsafe {
@@ -105,10 +299,16 @@ fn typing_key(vk: u32) -> bool {
 }
 
 unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code >= 0 && TRACK_KEYS.load(Ordering::Relaxed) {
+    if code >= 0 && matches!(w.0 as u32, 0x100 | 0x104) {
         let k = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
-        if matches!(w.0 as u32, 0x100 | 0x104) && typing_key(k.vkCode) {
-            KEYS.fetch_add(1, Ordering::Relaxed);
+        match k.vkCode {
+            0xAF => { VOL_UP.fetch_add(1, Ordering::Relaxed); }
+            0xAE => { VOL_DOWN.fetch_add(1, Ordering::Relaxed); }
+            0xAD => { VOL_MUTE.fetch_add(1, Ordering::Relaxed); }
+            vk if TRACK_KEYS.load(Ordering::Relaxed) && typing_key(vk) => {
+                KEYS.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
         }
     }
     unsafe { CallNextHookEx(None, code, w, l) }
@@ -363,12 +563,47 @@ pub fn window_rect(hwnd: HWND) -> Option<windows::Win32::Foundation::RECT> {
     }
 }
 
-pub fn work_area(x: i32, y: i32) -> windows::Win32::Foundation::RECT {
+pub fn work_area(x: i32, y: i32) -> RECT {
     unsafe {
         let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetMonitorInfoW(mon, &mut info).as_bool() { info.rcWork } else { windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1920, bottom: 1080 } }
+        if GetMonitorInfoW(mon, &mut info).as_bool() { info.rcWork } else { RECT { left: 0, top: 0, right: 1920, bottom: 1080 } }
     }
+}
+
+unsafe extern "system" fn enum_monitor_cb(
+    _mon: HMONITOR,
+    _hdc: HDC,
+    rc: *mut RECT,
+    lp: LPARAM,
+) -> windows::core::BOOL {
+    if !rc.is_null() && lp.0 != 0 {
+        unsafe {
+            let rects = &mut *(lp.0 as *mut Vec<RECT>);
+            let r = *rc;
+            if r.right > r.left && r.bottom > r.top {
+                rects.push(r);
+            }
+        }
+    }
+    true.into()
+}
+
+/// Enumerates all display monitor rectangles in virtual-screen coordinates, falling back to `work_area(0, 0)`.
+pub fn monitor_rects() -> Vec<RECT> {
+    let mut rects: Vec<RECT> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitor_cb),
+            LPARAM((&mut rects as *mut Vec<RECT>) as isize),
+        );
+    }
+    if rects.is_empty() {
+        rects.push(work_area(0, 0));
+    }
+    rects
 }
 
 pub fn cursor_pos() -> (i32, i32) {
@@ -398,29 +633,90 @@ pub fn take_counts() -> (i32, i32, i32, i32, i32) {
     )
 }
 
+/// Drains and returns `(vol_up, vol_down, vol_mute)` key-down counts captured by the keyboard hook.
+pub fn take_volume_keys() -> (i32, i32, i32) {
+    (
+        VOL_UP.swap(0, Ordering::Relaxed),
+        VOL_DOWN.swap(0, Ordering::Relaxed),
+        VOL_MUTE.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// Maps a WASAPI `(level, muted)` transition to a meow loudness cue (`1.0` loud, `0.0` soft),
+/// suppressing duplicate events within 350ms of a hardware volume key press.
+pub fn wasapi_volume_event(
+    since_key: std::time::Duration,
+    prev: (f32, bool),
+    cur: (f32, bool),
+) -> Option<f32> {
+    if since_key <= std::time::Duration::from_millis(350) {
+        return None;
+    }
+    let (pv, pm) = prev;
+    let (nv, nm) = cur;
+    if (nv - pv).abs() <= 0.005 && nm == pm {
+        return None;
+    }
+    Some(if nv > pv + 0.005 && !nm { 1.0 } else { 0.0 })
+}
+
+struct VolumeCache {
+    enumerator: IMMDeviceEnumerator,
+    endpoint: Option<(String, IAudioEndpointVolume)>,
+}
+
 thread_local! {
-    static VOL_EP: std::cell::RefCell<Option<IAudioEndpointVolume>> = const { std::cell::RefCell::new(None) };
+    static VOL_CACHE: std::cell::RefCell<Option<VolumeCache>> = const { std::cell::RefCell::new(None) };
+}
+
+fn device_id_string(device: &IMMDevice) -> Option<String> {
+    unsafe {
+        let raw = device.GetId().ok()?;
+        let s = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0.cast()));
+        s
+    }
+}
+
+/// Returns `(scalar_0_to_1, muted)` from the current default `eRender`/`eConsole` audio endpoint,
+/// refreshing the cached endpoint whenever the default device ID changes.
+pub fn volume_state() -> Option<(f32, bool)> {
+    ensure_com_init();
+    VOL_CACHE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            let enumerator: IMMDeviceEnumerator =
+                unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
+            *guard = Some(VolumeCache { enumerator, endpoint: None });
+        }
+        let cache = guard.as_mut()?;
+        let Ok(device) = (unsafe { cache.enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }) else {
+            *guard = None;
+            return None;
+        };
+        let id = device_id_string(&device)?;
+        let need_activate = cache.endpoint.as_ref().is_none_or(|(cached_id, _)| cached_id != &id);
+        if need_activate {
+            cache.endpoint = None;
+            let vol: IAudioEndpointVolume =
+                unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }.ok()?;
+            cache.endpoint = Some((id, vol));
+        }
+        let ep = &cache.endpoint.as_ref()?.1;
+        let Ok(scalar) = (unsafe { ep.GetMasterVolumeLevelScalar() }) else {
+            cache.endpoint = None;
+            return None;
+        };
+        let Ok(muted) = (unsafe { ep.GetMute() }) else {
+            cache.endpoint = None;
+            return None;
+        };
+        Some((scalar, muted.as_bool()))
+    })
 }
 
 pub fn volume_level() -> Option<f32> {
-    VOL_EP.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        if let Some(ep) = guard.as_ref() {
-            if let Ok(v) = unsafe { ep.GetMasterVolumeLevelScalar() } {
-                return Some(v);
-            }
-            *guard = None;
-        }
-        ensure_com_init();
-        unsafe {
-            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&IMMDeviceEnumerator::IID, None, CLSCTX_ALL).ok()?;
-            let device: IMMDevice = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
-            let vol: IAudioEndpointVolume = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
-            let scalar = vol.GetMasterVolumeLevelScalar().ok()?;
-            *guard = Some(vol);
-            Some(scalar)
-        }
-    })
+    volume_state().map(|(v, _)| v)
 }
 
 pub fn parse_run_path(raw: &str) -> &str {

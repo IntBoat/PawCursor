@@ -1,7 +1,7 @@
 use crate::i18n::{self, Lang};
 use crate::model::{hex_to_colorref, Accessory, Animal, Model, Pattern, Style};
 use crate::overlay::wide;
-use crate::pose::{Act, Animator, CANVAS_H, CANVAS_W, build_rig, frac};
+use crate::pose::{Act, Animator, CANVAS_H, CANVAS_W, ORIGIN_U, build_rig, frac};
 use crate::render::Renderer;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -19,11 +19,11 @@ use windows::Win32::{
         FW_NORMAL, FW_SEMIBOLD, NULL_PEN, OUT_DEFAULT_PRECIS, PS_SOLID, SRCCOPY, TRANSPARENT,
     },
     UI::Controls::Dialogs::{ChooseColorW, GetOpenFileNameW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, OFN_FILEMUSTEXIST, OPENFILENAMEW},
-    UI::Controls::{
-        InitCommonControlsEx, CDDS_PREPAINT, CDRF_SKIPDEFAULT, DRAWITEMSTRUCT,
-        ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, NMCUSTOMDRAW, NM_CUSTOMDRAW, NMHDR, ODS_SELECTED, SetScrollInfo,
+    UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, SetScrollInfo},
+    UI::Input::KeyboardAndMouse::{
+        EnableWindow, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+        TME_LEAVE, TRACKMOUSEEVENT, VK_END, VK_HOME, VK_LEFT, VK_RIGHT,
     },
-    UI::Input::KeyboardAndMouse::{EnableWindow, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
     UI::WindowsAndMessaging::*,
 };
 use windows::core::{PCWSTR, w};
@@ -33,8 +33,6 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const TBM_GETPOS: u32 = 0x0400;
 const TBM_SETPOS: u32 = 0x0405;
 const TBM_SETRANGE: u32 = 0x0406;
-const TBM_GETCHANNELRECT: u32 = 0x041A;
-const TBM_GETTHUMBRECT: u32 = 0x0419;
 
 static STATE: OnceLock<Mutex<Option<Model>>> = OnceLock::new();
 static DIRTY: AtomicBool = AtomicBool::new(false);
@@ -251,6 +249,16 @@ impl Drop for Back {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SliderState {
+    hwnd: isize,
+    lo: i32,
+    hi: i32,
+    pos: i32,
+    dragging: bool,
+    changed: bool,
+}
+
 thread_local! {
     static PREVIEW: std::cell::RefCell<Option<Preview>> = const { std::cell::RefCell::new(None) };
     static THUMBS: std::cell::RefCell<Vec<Thumb>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -269,6 +277,8 @@ thread_local! {
     static FORM_KEY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SHELF_KEY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static BUFS: std::cell::RefCell<Vec<Back>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SLIDERS: std::cell::RefCell<Vec<SliderState>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LAST_THUMB_REFRESH: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
 }
 
 fn with_gdi<R>(f: impl FnOnce(&GdiCache) -> R) -> R {
@@ -340,8 +350,61 @@ fn create(parent: HWND, cls: &str, text: &str, style: WINDOW_STYLE, x: i32, y: i
     }
 }
 
+pub fn slider_value_from_x(x: i32, left: i32, right: i32, lo: i32, hi: i32) -> i32 {
+    if hi <= lo { return lo; }
+    let span = right - left;
+    if span <= 0 { return lo; }
+    let t = ((x - left) as f64 / span as f64).clamp(0.0, 1.0);
+    (lo as f64 + t * (hi - lo) as f64).round() as i32
+}
+
+fn slider_track_bounds(rc: RECT) -> (i32, i32, i32, i32) {
+    let rad = px(6).max(5);
+    let left = rc.left + rad + px(1);
+    let right = (rc.right - rad - px(1)).max(left);
+    let mid = (rc.top + rc.bottom) / 2;
+    (left, right, mid, rad)
+}
+
+fn slider_get(hwnd: HWND) -> SliderState {
+    let key = hwnd.0 as isize;
+    SLIDERS.with(|s| {
+        s.borrow()
+            .iter()
+            .copied()
+            .find(|st| st.hwnd == key)
+            .unwrap_or(SliderState { hwnd: key, lo: 0, hi: 100, pos: 0, dragging: false, changed: false })
+    })
+}
+
+fn slider_update(hwnd: HWND, f: impl FnOnce(&mut SliderState)) -> SliderState {
+    let key = hwnd.0 as isize;
+    SLIDERS.with(|s| {
+        let mut list = s.borrow_mut();
+        if let Some(st) = list.iter_mut().find(|st| st.hwnd == key) {
+            f(st);
+            *st
+        } else {
+            let mut st = SliderState { hwnd: key, lo: 0, hi: 100, pos: 0, dragging: false, changed: false };
+            f(&mut st);
+            list.push(st);
+            st
+        }
+    })
+}
+
+unsafe fn notify_slider(hwnd: HWND, code: u32) {
+    unsafe {
+        if !is_open() { return; }
+        let parent = GetParent(hwnd).unwrap_or_default();
+        if !parent.0.is_null() && IsWindow(Some(parent)).as_bool() {
+            let _ = SendMessageW(parent, WM_HSCROLL, Some(WPARAM(code as usize)), Some(LPARAM(hwnd.0 as isize)));
+        }
+    }
+}
+
 fn slider(parent: HWND, id: usize, x: i32, y: i32, w: i32) -> HWND {
-    create(parent, "msctls_trackbar32", "", WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | 0x0010), x, y, w, px(22), id)
+    create(parent, "PawCursorSlider", "", WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0), x, y, w, px(22), id)
 }
 
 fn set_slider(hwnd: HWND, id: usize, lo: i32, hi: i32, value: i32) {
@@ -793,9 +856,11 @@ fn style_key(s: &Style) -> u64 {
         h = fnv(h, part.as_bytes());
         h = fnv(h, &[0xff]);
     }
+    h = fnv(h, s.image_file.as_deref().unwrap_or("").as_bytes());
+    h = fnv(h, &[0xff]);
     let meta = [s.animal.index() as u8, s.pattern as u8, s.accessory as u8, s.nose as u8];
     h = fnv(h, &meta);
-    for v in [s.chub, s.head, s.ears, s.tail, s.fluff, s.eye_size, s.pupil_size] {
+    for v in [s.chub, s.head, s.ears, s.tail, s.fluff, s.eye_size, s.pupil_size, s.outline_width] {
         h = fnv(h, &((v * 100.0).round() as i32).to_le_bytes());
     }
     h.max(1)
@@ -803,7 +868,6 @@ fn style_key(s: &Style) -> u64 {
 
 fn render_thumb_with(renderer: &mut Renderer, style: &Style) -> Option<Dib> {
     let side = px(72).max(48);
-    if style.animal == Animal::Picture { return None; }
     let mut out = vec![0u8; (side * side * 4) as usize];
     let mut anim = Animator::default();
     anim.heading = -2.2;
@@ -812,8 +876,15 @@ fn render_thumb_with(renderer: &mut Renderer, style: &Style) -> Option<Dib> {
     let scale = side as f32 / 168.0;
     let w = (CANVAS_W * scale).ceil() as u32;
     let h = (CANVAS_H * scale).ceil() as u32;
-    let rig = build_rig(anim.pose, style, anim.heading, anim.eyes(), -1.0, 0.0, 0.0);
-    renderer.draw(&rig.prims, &rig.u, w, h, scale);
+    let drawn = if style.animal == Animal::Picture {
+        renderer.draw_sticker(style, anim.pose, -1.5, w, h, scale)
+    } else {
+        let rig = build_rig(anim.pose, style, anim.heading, anim.eyes(), -1.0, 0.0, 0.0);
+        renderer.draw(&rig.prims, &rig.u, w, h, scale)
+    };
+    if !drawn {
+        return None;
+    }
     let src = renderer.pixels();
     let (rw, rh) = renderer.pixel_size();
     let rw = rw.max(0) as usize;
@@ -837,50 +908,58 @@ fn render_thumb_with(renderer: &mut Renderer, style: &Style) -> Option<Dib> {
 
 fn render_badge_with(renderer: &mut Renderer, style: &Style) {
     let side = px(32).max(24);
-    let mut dib = None;
-    if style.animal != Animal::Picture {
-        let mut out = vec![0u8; (side * side * 4) as usize];
-        let mut anim = Animator::default();
-        anim.heading = -1.75;
-        anim.play(Act::Sit, true);
-        anim.snap();
-        let face = if style.animal == Animal::Bunny { 106.0 } else { 78.0 };
-        let scale = side as f32 / face;
-        let w = (CANVAS_W * scale).ceil() as u32;
-        let h = (CANVAS_H * scale).ceil() as u32;
+    let mut out = vec![0u8; (side * side * 4) as usize];
+    let mut anim = Animator::default();
+    anim.heading = -1.75;
+    anim.play(Act::Sit, true);
+    anim.snap();
+    let (face, top_u) = match style.animal {
+        Animal::Picture => (116.0, ORIGIN_U.y + 46.0 + 58.0),
+        Animal::Bunny => (106.0, 92.0 + 106.0),
+        _ => (78.0, 92.0 + 78.0),
+    };
+    let scale = side as f32 / face;
+    let w = (CANVAS_W * scale).ceil() as u32;
+    let h = (CANVAS_H * scale).ceil() as u32;
+    let drawn = if style.animal == Animal::Picture {
+        renderer.draw_sticker(style, anim.pose, -1.5, w, h, scale)
+    } else {
         let rig = build_rig(anim.pose, style, anim.heading, anim.eyes(), -1.0, 0.0, 0.0);
-        renderer.draw(&rig.prims, &rig.u, w, h, scale);
-        unsafe {
-            let hdc = GetDC(None);
-            let mem = CreateCompatibleDC(Some(hdc));
-            let bmp = CreateCompatibleBitmap(hdc, side, side);
-            let old = SelectObject(mem, HGDIOBJ(bmp.0));
-            let rc = RECT { left: 0, top: 0, right: side, bottom: side };
-            fill(mem, rc, COL_BG);
-            pill_bordered(mem, rc, COL_CARD, COL_BORDER, side);
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, BlendFlags: 0 };
-            let sx = ((120.0 - face / 2.0) * scale) as i32;
-            let sy = h as i32 - ((92.0 + face) * scale) as i32;
-            let _ = AlphaBlend(mem, 0, 0, side, side, renderer.hdc(), sx.max(0), sy.max(0), side, side, blend);
-            let mut info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: side,
-                    biHeight: -side,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let _ = windows::Win32::Graphics::Gdi::GetDIBits(mem, bmp, 0, side as u32, Some(out.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
-            SelectObject(mem, old);
-            let _ = DeleteObject(HGDIOBJ(bmp.0));
-            let _ = DeleteDC(mem);
-            let _ = ReleaseDC(None, hdc);
-        }
-        dib = Dib::from_bgra(side, side, &out);
+        renderer.draw(&rig.prims, &rig.u, w, h, scale)
+    };
+    if !drawn {
+        return;
     }
+    unsafe {
+        let hdc = GetDC(None);
+        let mem = CreateCompatibleDC(Some(hdc));
+        let bmp = CreateCompatibleBitmap(hdc, side, side);
+        let old = SelectObject(mem, HGDIOBJ(bmp.0));
+        let rc = RECT { left: 0, top: 0, right: side, bottom: side };
+        fill(mem, rc, COL_BG);
+        pill_bordered(mem, rc, COL_CARD, COL_BORDER, side);
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, BlendFlags: 0 };
+        let sx = ((ORIGIN_U.x - face / 2.0) * scale) as i32;
+        let sy = h as i32 - (top_u * scale) as i32;
+        let _ = AlphaBlend(mem, 0, 0, side, side, renderer.hdc(), sx.max(0), sy.max(0), side, side, blend);
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: side,
+                biHeight: -side,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _ = windows::Win32::Graphics::Gdi::GetDIBits(mem, bmp, 0, side as u32, Some(out.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+        SelectObject(mem, old);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mem);
+        let _ = ReleaseDC(None, hdc);
+    }
+    let dib = Dib::from_bgra(side, side, &out);
     BADGE.with(|b| *b.borrow_mut() = dib);
 }
 
@@ -893,10 +972,8 @@ fn refresh_thumb(hwnd: HWND) {
         THUMBS_DIRTY.store(true, Ordering::Relaxed);
     }
     THUMBS.with(|cache| {
-        let mut c = cache.borrow_mut();
-        let before = c.len();
-        c.retain(|t| t.id != style.id || t.key == key);
-        if c.len() != before || !c.iter().any(|t| t.id == style.id) {
+        let c = cache.borrow();
+        if c.iter().find(|t| t.id == style.id).is_none_or(|t| t.key != key) {
             THUMBS_DIRTY.store(true, Ordering::Relaxed);
         }
     });
@@ -910,43 +987,174 @@ fn refresh_thumb(hwnd: HWND) {
     }
 }
 
-unsafe fn draw_slider(cd: &NMCUSTOMDRAW) -> u32 {
-    if cd.dwDrawStage != CDDS_PREPAINT { return 0; }
+unsafe extern "system" fn slider_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
-        let hwnd = cd.hdr.hwndFrom;
-        let mut rc = RECT::default();
-        let _ = GetClientRect(hwnd, &mut rc);
-        let mut ch = RECT::default();
-        let mut th = RECT::default();
-        let _ = SendMessageW(hwnd, TBM_GETCHANNELRECT, Some(WPARAM(0)), Some(LPARAM(&mut ch as *mut RECT as isize)));
-        let _ = SendMessageW(hwnd, TBM_GETTHUMBRECT, Some(WPARAM(0)), Some(LPARAM(&mut th as *mut RECT as isize)));
-        let min = SendMessageW(hwnd, 0x0401, None, None).0 as i32;
-        let max = SendMessageW(hwnd, 0x0402, None, None).0 as i32;
-        let pos = SendMessageW(hwnd, TBM_GETPOS, None, None).0 as i32;
-        scratch_paint(cd.hdc, rc, |hdc, local| {
-            with_gdi(|g| {
-                let _ = FillRect(hdc, &local, g.br_card);
-                let l = ch.left;
-                let r = ch.right;
-                let mid = (ch.top + ch.bottom) / 2;
-                let track = RECT { left: l, top: mid - px(2), right: r, bottom: mid + px(2) };
-                pill_cached(hdc, track, g.br_border, g.pen_border, px(4));
-                let span = (max - min).max(1);
-                let x = l + (r - l) * (pos - min) / span;
-                if x > l {
-                    pill_cached(hdc, RECT { left: l, top: track.top, right: x, bottom: track.bottom }, g.br_accent, g.pen_accent, px(4));
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_ENABLE => {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
+            TBM_SETRANGE => {
+                let lo = (lp.0 as usize & 0xffff) as u16 as i16 as i32;
+                let hi = (((lp.0 as usize) >> 16) & 0xffff) as u16 as i16 as i32;
+                let hi = hi.max(lo);
+                slider_update(hwnd, |st| {
+                    st.lo = lo;
+                    st.hi = hi;
+                    st.pos = st.pos.clamp(lo, hi);
+                });
+                if wp.0 != 0 {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
-                let cx = (th.left + th.right) / 2;
-                let cy = (th.top + th.bottom) / 2;
-                let rad = px(6).max(5);
-                let old_b = SelectObject(hdc, HGDIOBJ(g.br_card.0));
-                let old_p = SelectObject(hdc, HGDIOBJ(g.pen_accent_2.0));
-                let _ = Ellipse(hdc, cx - rad, cy - rad, cx + rad, cy + rad);
-                SelectObject(hdc, old_b);
-                SelectObject(hdc, old_p);
-            });
-        });
-        CDRF_SKIPDEFAULT
+                LRESULT(0)
+            }
+            TBM_SETPOS => {
+                let val = lp.0 as i32;
+                slider_update(hwnd, |st| {
+                    st.pos = val.clamp(st.lo, st.hi);
+                });
+                if wp.0 != 0 {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            TBM_GETPOS => LRESULT(slider_get(hwnd).pos as isize),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let st = slider_get(hwnd);
+                let enabled = IsWindowEnabled(hwnd).as_bool();
+                scratch_paint(hdc, rc, |mem, local| {
+                    with_gdi(|g| {
+                        let _ = FillRect(mem, &local, g.br_card);
+                        let (l, r, mid, rad) = slider_track_bounds(local);
+                        let track = RECT { left: l, top: mid - px(2), right: r, bottom: mid + px(2) };
+                        pill_cached(mem, track, g.br_border, g.pen_border, px(4));
+                        let span = (st.hi - st.lo).max(1);
+                        let x = l + (((r - l) as i64 * (st.pos - st.lo) as i64) / span as i64) as i32;
+                        let fill_br = if enabled { g.br_accent } else { g.br_track_off };
+                        let fill_pen = if enabled { g.pen_accent } else { g.pen_track_off };
+                        if x > l {
+                            pill_cached(mem, RECT { left: l, top: track.top, right: x, bottom: track.bottom }, fill_br, fill_pen, px(4));
+                        }
+                        let thumb_pen = if enabled { g.pen_accent_2 } else { g.pen_track_off };
+                        let old_b = SelectObject(mem, HGDIOBJ(g.br_card.0));
+                        let old_p = SelectObject(mem, HGDIOBJ(thumb_pen.0));
+                        let _ = Ellipse(mem, x - rad, mid - rad, x + rad, mid + rad);
+                        SelectObject(mem, old_b);
+                        SelectObject(mem, old_p);
+                    });
+                });
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let _ = SetFocus(Some(hwnd));
+                SetCapture(hwnd);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let (l, r, _, _) = slider_track_bounds(rc);
+                let x = (lp.0 as usize & 0xffff) as u16 as i16 as i32;
+                let mut moved = false;
+                slider_update(hwnd, |st| {
+                    let next = slider_value_from_x(x, l, r, st.lo, st.hi);
+                    st.dragging = true;
+                    st.changed = false;
+                    if next != st.pos {
+                        st.pos = next;
+                        st.changed = true;
+                        moved = true;
+                    }
+                });
+                if moved {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    notify_slider(hwnd, SB_THUMBTRACK.0 as u32);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let st = slider_get(hwnd);
+                if !st.dragging { return LRESULT(0); }
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let (l, r, _, _) = slider_track_bounds(rc);
+                let x = (lp.0 as usize & 0xffff) as u16 as i16 as i32;
+                let next = slider_value_from_x(x, l, r, st.lo, st.hi);
+                if next != st.pos {
+                    slider_update(hwnd, |s| {
+                        s.pos = next;
+                        s.changed = true;
+                    });
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    notify_slider(hwnd, SB_THUMBTRACK.0 as u32);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let st = slider_get(hwnd);
+                if !st.dragging { return LRESULT(0); }
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let (l, r, _, _) = slider_track_bounds(rc);
+                let x = (lp.0 as usize & 0xffff) as u16 as i16 as i32;
+                let next = slider_value_from_x(x, l, r, st.lo, st.hi);
+                let moved = next != st.pos;
+                let was_changed = st.changed || moved;
+                slider_update(hwnd, |s| {
+                    s.dragging = false;
+                    s.changed = false;
+                    s.pos = next;
+                });
+                if moved {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                let _ = ReleaseCapture();
+                if was_changed {
+                    notify_slider(hwnd, SB_ENDSCROLL.0 as u32);
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                let key = hwnd.0 as isize;
+                let should_end = SLIDERS.with(|s| {
+                    if let Some(st) = s.borrow_mut().iter_mut().find(|st| st.hwnd == key) {
+                        let was_dragging = std::mem::replace(&mut st.dragging, false);
+                        let was_changed = std::mem::replace(&mut st.changed, false);
+                        was_dragging && was_changed
+                    } else {
+                        false
+                    }
+                });
+                if should_end {
+                    notify_slider(hwnd, SB_ENDSCROLL.0 as u32);
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                let st = slider_get(hwnd);
+                let next = match wp.0 as u16 {
+                    k if k == VK_LEFT.0 => (st.pos - 1).clamp(st.lo, st.hi),
+                    k if k == VK_RIGHT.0 => (st.pos + 1).clamp(st.lo, st.hi),
+                    k if k == VK_HOME.0 => st.lo,
+                    k if k == VK_END.0 => st.hi,
+                    _ => return DefWindowProcW(hwnd, msg, wp, lp),
+                };
+                if next != st.pos {
+                    slider_update(hwnd, |s| s.pos = next);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    notify_slider(hwnd, SB_ENDSCROLL.0 as u32);
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                SLIDERS.with(|s| s.borrow_mut().retain(|st| st.hwnd != hwnd.0 as isize));
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
     }
 }
 
@@ -1043,7 +1251,21 @@ unsafe fn paint_shelf(hdc: HDC, rc: RECT) {
                     pill_cached(hdc, trc, br, pen, px(14));
                 });
                 let left = trc.left + (trc.right - trc.left - side) / 2;
-                if style.animal == Animal::Picture {
+                let mut drew_thumb = false;
+                THUMBS.with(|cache| {
+                    if let Some(thumb) = cache.borrow().iter().find(|t| t.id == style.id)
+                        && let Some(dib) = thumb.dib.as_ref()
+                    {
+                        with_gdi(|g| {
+                            let old = SelectObject(g.blit_dc, HGDIOBJ(dib.bmp.0));
+                            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, BlendFlags: 0 };
+                            let _ = AlphaBlend(hdc, left, trc.top + px(2), side, side, g.blit_dc, 0, 0, dib.w, dib.h, blend);
+                            SelectObject(g.blit_dc, old);
+                        });
+                        drew_thumb = true;
+                    }
+                });
+                if !drew_thumb && style.animal == Animal::Picture {
                     let mut text = wide(if style.emoji.is_empty() { "🐾" } else { &style.emoji });
                     let mut box_rc = RECT { left, top: trc.top + px(4), right: left + side, bottom: trc.top + px(4) + side };
                     let _ = SetBkMode(hdc, TRANSPARENT);
@@ -1051,19 +1273,6 @@ unsafe fn paint_shelf(hdc: HDC, rc: RECT) {
                     let old = SelectObject(hdc, HGDIOBJ(FONT_TITLE.with(|f| f.get()).0));
                     let _ = DrawTextW(hdc, &mut text, &mut box_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     SelectObject(hdc, old);
-                } else {
-                    THUMBS.with(|cache| {
-                        if let Some(thumb) = cache.borrow().iter().find(|t| t.id == style.id)
-                            && let Some(dib) = thumb.dib.as_ref()
-                        {
-                            with_gdi(|g| {
-                                let old = SelectObject(g.blit_dc, HGDIOBJ(dib.bmp.0));
-                                let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, BlendFlags: 0 };
-                                let _ = AlphaBlend(hdc, left, trc.top + px(2), side, side, g.blit_dc, 0, 0, dib.w, dib.h, blend);
-                                SelectObject(g.blit_dc, old);
-                            });
-                        }
-                    });
                 }
                 let mut name = wide(&style.name);
                 let mut nr = RECT { left: trc.left + px(2), top: trc.bottom - px(22), right: trc.right - px(2), bottom: trc.bottom - px(2) };
@@ -1134,6 +1343,7 @@ fn apply_lang(hwnd: HWND) {
     }
     FORM_KEY.with(|k| k.set(0));
     SHELF_KEY.with(|k| k.set(0));
+    LAST_THUMB_REFRESH.with(|c| c.set(None));
     rebuild_form(hwnd);
 }
 
@@ -1306,7 +1516,7 @@ fn track_pos(hwnd: HWND, bar: SCROLLBAR_CONSTANTS) -> i32 {
 unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_COMMAND | WM_HSCROLL | WM_DRAWITEM | WM_NOTIFY | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => forward(hwnd, msg, wp, lp),
+            WM_COMMAND | WM_HSCROLL | WM_DRAWITEM | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => forward(hwnd, msg, wp, lp),
             WM_ERASEBKGND => LRESULT(1),
             WM_VSCROLL => {
                 let code = (wp.0 as u32) & 0xffff;
@@ -1472,7 +1682,7 @@ unsafe fn handle_command(hwnd: HWND, wp: WPARAM) {
                 rebuild_shelf(hwnd);
             }
             ID_WORD if code == EN_CHANGE => { let v = text_of(hwnd, ID_WORD); edit(|m| m.edit(|s| s.word = v.chars().take(10).collect())); }
-            ID_EMOJI if code == EN_CHANGE => { let v = text_of(hwnd, ID_EMOJI); edit(|m| m.edit(|s| { s.emoji = v; s.image_file = None; })); SHELF_KEY.with(|k| k.set(0)); rebuild_shelf(hwnd); }
+            ID_EMOJI if code == EN_CHANGE => { let v = text_of(hwnd, ID_EMOJI); edit(|m| m.edit(|s| { s.emoji = v; s.image_file = None; })); SHELF_KEY.with(|k| k.set(0)); rebuild_shelf(hwnd); refresh_thumb(hwnd); }
             ID_ANIMAL if code == CBN_SELCHANGE => {
                 let i = combo(hwnd, ID_ANIMAL).max(0) as usize;
                 if let Some(a) = Animal::ALL.get(i).copied() {
@@ -1570,32 +1780,40 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 LRESULT(1)
             }
             WM_HSCROLL => {
-                if FILLING.load(Ordering::Relaxed) { return LRESULT(0); }
+                if FILLING.load(Ordering::Relaxed) || lp.0 == 0 { return LRESULT(0); }
                 let id = GetDlgCtrlID(HWND(lp.0 as *mut _)) as usize;
                 let raw = slider_pos(hwnd, id);
                 let v = raw as f32 / 100.0;
-                match id {
-                    ID_EYE_SIZE => edit(|m| m.edit(|s| s.eye_size = v)),
-                    ID_PUPIL_SIZE => edit(|m| m.edit(|s| s.pupil_size = v)),
-                    ID_CHUB => edit(|m| m.edit(|s| s.chub = v)),
-                    ID_HEAD => edit(|m| m.edit(|s| s.head = v)),
-                    ID_EARS => edit(|m| m.edit(|s| s.ears = v)),
-                    ID_TAIL => edit(|m| m.edit(|s| s.tail = v)),
-                    ID_FLUFF => edit(|m| m.edit(|s| s.fluff = v)),
-                    ID_OUTLINE_W => edit(|m| m.edit(|s| s.outline_width = v)),
-                    ID_SIZE => edit(|m| m.settings.size = raw as f64),
-                    ID_OPACITY => edit(|m| m.settings.opacity = raw as f64 / 100.0),
-                    ID_VOLUME => edit(|m| m.settings.sound_volume = raw as f64 / 100.0),
-                    ID_RUN => edit(|m| m.settings.run_speed = raw as f64 / 100.0),
-                    _ => {}
-                }
-                refresh_thumb(hwnd);
-                LRESULT(0)
-            }
-            WM_NOTIFY => {
-                let hdr = &*(lp.0 as *const NMHDR);
-                if hdr.code == NM_CUSTOMDRAW {
-                    return LRESULT(draw_slider(&*(lp.0 as *const NMCUSTOMDRAW)) as isize);
+                let is_style = match id {
+                    ID_EYE_SIZE => { edit(|m| m.edit(|s| s.eye_size = v)); true }
+                    ID_PUPIL_SIZE => { edit(|m| m.edit(|s| s.pupil_size = v)); true }
+                    ID_CHUB => { edit(|m| m.edit(|s| s.chub = v)); true }
+                    ID_HEAD => { edit(|m| m.edit(|s| s.head = v)); true }
+                    ID_EARS => { edit(|m| m.edit(|s| s.ears = v)); true }
+                    ID_TAIL => { edit(|m| m.edit(|s| s.tail = v)); true }
+                    ID_FLUFF => { edit(|m| m.edit(|s| s.fluff = v)); true }
+                    ID_OUTLINE_W => { edit(|m| m.edit(|s| s.outline_width = v)); true }
+                    ID_SIZE => { edit(|m| m.settings.size = raw as f64); false }
+                    ID_OPACITY => { edit(|m| m.settings.opacity = raw as f64 / 100.0); false }
+                    ID_VOLUME => { edit(|m| m.settings.sound_volume = raw as f64 / 100.0); false }
+                    ID_RUN => { edit(|m| m.settings.run_speed = raw as f64 / 100.0); false }
+                    _ => false,
+                };
+                if is_style {
+                    let now = std::time::Instant::now();
+                    if (wp.0 as u32) & 0xffff == SB_ENDSCROLL.0 as u32 {
+                        LAST_THUMB_REFRESH.with(|c| c.set(Some(now)));
+                        rebuild_shelf(hwnd);
+                        refresh_thumb(hwnd);
+                    } else {
+                        let due = LAST_THUMB_REFRESH.with(|c| {
+                            c.get().is_none_or(|prev| now.duration_since(prev) >= std::time::Duration::from_millis(120))
+                        });
+                        if due {
+                            LAST_THUMB_REFRESH.with(|c| c.set(Some(now)));
+                            refresh_thumb(hwnd);
+                        }
+                    }
                 }
                 LRESULT(0)
             }
@@ -1684,6 +1902,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 BADGE.with(|b| *b.borrow_mut() = None);
                 BADGE_KEY.with(|k| k.set(0));
                 BUFS.with(|b| b.borrow_mut().clear());
+                SLIDERS.with(|s| s.borrow_mut().clear());
+                LAST_THUMB_REFRESH.with(|c| c.set(None));
                 SCRATCH.with(|s| *s.borrow_mut() = None);
                 GDI.with(|g| *g.borrow_mut() = None);
                 STUDIO_ICON.with(|ic| {
@@ -1720,6 +1940,7 @@ pub fn open(m: &Model) {
     LANG.store(Lang::parse(&m.settings.lang).index(), Ordering::Relaxed);
     FORM_KEY.with(|k| k.set(0));
     SHELF_KEY.with(|k| k.set(0));
+    LAST_THUMB_REFRESH.with(|c| c.set(None));
     let z = crate::platform::dpi_scale(200, 200);
     let next_scale = (z * 100.0).round() as i32;
     let prev_scale = SCALE.swap(next_scale, Ordering::Relaxed);
@@ -1742,9 +1963,8 @@ pub fn open(m: &Model) {
         BRUSH_CARD.with(|b| {
             if b.get().0.is_null() { b.set(CreateSolidBrush(COLORREF(COL_CARD))); }
         });
-        let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_BAR_CLASSES });
         let hinst = windows::Win32::Foundation::HINSTANCE(crate::platform::module().0);
-        for (name, proc) in [("PawCursorStudio", proc as _), ("PawCursorPreview", preview_proc as _), ("PawCursorForm", form_proc as _), ("PawCursorShelf", shelf_proc as _)] {
+        for (name, proc) in [("PawCursorStudio", proc as _), ("PawCursorPreview", preview_proc as _), ("PawCursorForm", form_proc as _), ("PawCursorShelf", shelf_proc as _), ("PawCursorSlider", slider_proc as _)] {
             let cls = wide(name);
             let _ = RegisterClassExW(&WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -1843,7 +2063,6 @@ pub fn tick(dt: f32, model: &Model) {
             SHELF_STYLES.with(|slot| {
                 let styles = slot.borrow();
                 for s in styles.iter() {
-                    if s.animal == Animal::Picture { continue; }
                     let key = style_key(s);
                     let missing = THUMBS.with(|cache| !cache.borrow().iter().any(|t| t.id == s.id && t.key == key));
                     if missing {
@@ -1876,14 +2095,34 @@ pub fn tick(dt: f32, model: &Model) {
         if p.anim.act.duration().is_some() && p.anim.finished() {
             p.anim.play(Act::Idle, false);
             PLAYING.store(Act::Idle as i32, Ordering::Relaxed);
+            unsafe {
+                for i in 0..Act::ALL.len() {
+                    let _ = InvalidateRect(Some(dlg(hwnd, ID_ACT0 + i)), None, false);
+                }
+            }
         }
         let scale = px(436) as f32 / CANVAS_W;
         let w = (CANVAS_W * scale).ceil() as u32;
         let h = (CANVAS_H * scale).ceil() as u32;
-        let spinner = if p.anim.act == Act::Loading { frac(p.anim.time * 1.1) } else { -1.0 };
-        let rig = build_rig(p.anim.pose, style, p.anim.heading + p.anim.spin(), p.anim.eyes(), spinner, p.anim.time, 0.0);
-        p.renderer.draw(&rig.prims, &rig.u, w, h, scale);
-        p.lines = rig.bones;
-        unsafe { let _ = InvalidateRect(Some(p.hwnd), None, false); }
+        let drawn = if style.animal == Animal::Picture {
+            let ok = p.renderer.draw_sticker(style, p.anim.pose, p.anim.heading + p.anim.spin(), w, h, scale);
+            if ok {
+                p.renderer.draw_fx(p.anim.act, p.anim.t, p.anim.time, glam::Vec2::new(ORIGIN_U.x, ORIGIN_U.y + 52.0), &style.accent, scale);
+                p.lines.clear();
+            }
+            ok
+        } else {
+            let spinner = if p.anim.act == Act::Loading { frac(p.anim.time * 1.1) } else { -1.0 };
+            let rig = build_rig(p.anim.pose, style, p.anim.heading + p.anim.spin(), p.anim.eyes(), spinner, p.anim.time, 0.0);
+            let ok = p.renderer.draw(&rig.prims, &rig.u, w, h, scale);
+            if ok {
+                p.renderer.draw_fx(p.anim.act, p.anim.t, p.anim.time, glam::Vec2::new(rig.u.head_c[0], rig.u.head_c[1]), &style.accent, scale);
+                p.lines = rig.bones;
+            }
+            ok
+        };
+        if drawn {
+            unsafe { let _ = InvalidateRect(Some(p.hwnd), None, false); }
+        }
     });
 }
