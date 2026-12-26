@@ -283,6 +283,58 @@ impl Renderer {
         }
     }
 
+    pub fn draw_fx(&mut self, act: Act, t: f32, time: f32, head_xy: Vec2, accent_hex: &str, scale: f32) {
+        if !matches!(act, Act::Purr | Act::Fall) || scale <= 0.0 || self.bits.is_null() || self.rt_w == 0 || self.rt_h == 0 {
+            return;
+        }
+        let w = self.rt_w as i32;
+        let h = self.rt_h as i32;
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.bits as *mut u8, (w * h * 4) as usize) };
+        let acc = crate::model::hex_to_rgba(accent_hex);
+        let fill_rgb = [
+            (acc[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (acc[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (acc[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ];
+        let hx = head_xy.x * scale;
+        let hy = h as f32 - head_xy.y * scale;
+        let ow = (1.35 * scale).max(1.0);
+
+        match act {
+            Act::Purr => {
+                let x_off = [-14.0_f32, 2.0, 15.0];
+                let sizes = [6.4_f32, 5.2, 5.8];
+                for i in 0..3 {
+                    let p = ((t - i as f32 * 0.25) / 2.1).clamp(0.0, 1.0);
+                    let fade = crate::pose::smooth(p / 0.2) * (1.0 - crate::pose::smooth((p - 0.68) / 0.32));
+                    if fade <= 0.01 { continue; }
+                    let sway = (time * 3.2 + i as f32 * 2.1).sin() * 3.5;
+                    let cx = hx + (x_off[i] + sway) * scale;
+                    let cy = hy - (28.0 + p * 34.0) * scale;
+                    let rad = sizes[i] * (0.75 + 0.25 * crate::pose::smooth(p / 0.2)) * scale;
+                    let rgba = [fill_rgb[0], fill_rgb[1], fill_rgb[2], (fade * 255.0).round() as u8];
+                    draw_sdf_sprite(dst, (w, h), Vec2::new(cx, cy), rad, ow, rgba, |d| sd_heart(d, rad));
+                }
+            }
+            Act::Fall => {
+                let fade = crate::pose::smooth(t / 0.25) * (1.0 - crate::pose::smooth((t - 2.9) / 0.7));
+                if fade <= 0.01 { return; }
+                let rx = 22.0 * scale;
+                let ry = 7.5 * scale;
+                let oy = hy - 34.0 * scale;
+                let rgba = [fill_rgb[0], fill_rgb[1], fill_rgb[2], (fade * 255.0).round() as u8];
+                for i in 0..3 {
+                    let ang = time * 4.2 + i as f32 * std::f32::consts::TAU / 3.0;
+                    let cx = hx + ang.cos() * rx;
+                    let cy = oy + ang.sin() * ry;
+                    let rad = (5.8 + 1.2 * ang.sin()) * scale;
+                    draw_sdf_sprite(dst, (w, h), Vec2::new(cx, cy), rad, ow, rgba, |d| sd_star4(d, rad));
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn hdc(&self) -> windows::Win32::Graphics::Gdi::HDC { self.hdc }
     pub fn pixel_size(&self) -> (i32, i32) { (self.rt_w as i32, self.rt_h as i32) }
     pub fn pixels(&self) -> &[u8] {
@@ -348,4 +400,69 @@ fn stroke_behind(dst: &mut [u8], size: (i32, i32), p0: Vec2, p1: Vec2, rad: f32,
             }
         }
     }
+}
+
+fn draw_sdf_sprite(
+    dst: &mut [u8],
+    size: (i32, i32),
+    center: Vec2,
+    rad: f32,
+    ow: f32,
+    rgba: [u8; 4],
+    sdf: impl Fn(Vec2) -> f32,
+) {
+    if rgba[3] == 0 || rad <= 0.0 {
+        return;
+    }
+    let (w, h) = size;
+    let bound = (rad + ow + 2.0).ceil() as i32;
+    let x0 = (center.x.floor() as i32 - bound).max(0);
+    let x1 = (center.x.ceil() as i32 + bound).min(w - 1);
+    let y0 = (center.y.floor() as i32 - bound).max(0);
+    let y1 = (center.y.ceil() as i32 + bound).min(h - 1);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let d = sdf(Vec2::new(x as f32 - center.x, y as f32 - center.y));
+            let rim = (0.5 - (d - ow)).clamp(0.0, 1.0);
+            if rim <= 0.0 {
+                continue;
+            }
+            let fill = (0.5 - d).clamp(0.0, 1.0);
+            let r = (rgba[0] as f32 * fill + 255.0 * (1.0 - fill)).round() as u8;
+            let g = (rgba[1] as f32 * fill + 255.0 * (1.0 - fill)).round() as u8;
+            let b = (rgba[2] as f32 * fill + 255.0 * (1.0 - fill)).round() as u8;
+            let a = (rim * rgba[3] as f32).round() as u8;
+            put(dst, size, x, y, [r, g, b, a]);
+        }
+    }
+}
+
+fn sd_heart(delta: Vec2, rad: f32) -> f32 {
+    let s = rad / 0.6;
+    let px = delta.x.abs() / s;
+    let py = -delta.y / s + 0.55;
+    let d = if py + px > 1.0 {
+        Vec2::new(px - 0.25, py - 0.75).length() - std::f32::consts::FRAC_1_SQRT_2 * 0.5
+    } else {
+        let d1 = Vec2::new(px, py - 1.0).length_squared();
+        let m = 0.5 * (px + py).max(0.0);
+        let d2 = Vec2::new(px - m, py - m).length_squared();
+        d1.min(d2).sqrt() * if px >= py { 1.0 } else { -1.0 }
+    };
+    d * s
+}
+
+fn sd_star4(delta: Vec2, rad: f32) -> f32 {
+    let ax = delta.x.abs();
+    let ay = delta.y.abs();
+    let a = ax.max(ay);
+    let b = ax.min(ay);
+    let w = rad * 0.28;
+    let ab = Vec2::new(w - rad, w);
+    let ap = Vec2::new(a - rad, b);
+    let t = (ap.dot(ab) / ab.dot(ab)).clamp(0.0, 1.0);
+    let closest = Vec2::new(rad, 0.0) + ab * t;
+    let dist = (Vec2::new(a, b) - closest).length();
+    let side = ap.x * w + ap.y * (rad - w);
+    if side > 0.0 { dist } else { -dist }
 }

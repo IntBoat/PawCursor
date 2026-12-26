@@ -477,6 +477,54 @@ pub fn run() -> bool {
         &mut ok,
     );
 
+    // Collar bell uniform flag enables gold coloring in shader
+    let mut collared = crate::model::Style::builtins()[0].clone();
+    collared.accessory = crate::model::Accessory::Collar;
+    let rig_collar = build_rig(crate::pose::Pose::default(), &collared, -1.5, crate::pose::EyeMode::Open, -1.0, 0.0, 1.0);
+    let mut santa = collared.clone();
+    santa.accessory = crate::model::Accessory::Santa;
+    let rig_santa = build_rig(crate::pose::Pose::default(), &santa, -1.5, crate::pose::EyeMode::Open, -1.0, 0.0, 1.0);
+    check("collar sets gold bell uniform", rig_collar.u.p3[3] == 1.0 && rig_santa.u.p3[3] == 0.0, &mut ok);
+
+    // Accent hearts (Purr) and stars (Fall) FX render visible non-zero pixels
+    let mut fx_renderer = crate::render::Renderer::new();
+    let empty_u = crate::pose::Uniforms::default();
+    let head_xy = Vec2::new(120.0, 110.0);
+    let count_fx = |px: &[u8]| -> (usize, usize, usize, usize) {
+        let mut lit = 0usize;
+        let mut red_dom = 0usize;
+        let mut blue_dom = 0usize;
+        let mut white_rim = 0usize;
+        for c in px.as_chunks::<4>().0 {
+            if c[3] > 0 {
+                lit += 1;
+                if c[2] > c[0].saturating_add(40) { red_dom += 1; }
+                if c[0] > c[2].saturating_add(40) { blue_dom += 1; }
+                if c[0] > 200 && c[1] > 200 && c[2] > 200 { white_rim += 1; }
+            }
+        }
+        (lit, red_dom, blue_dom, white_rim)
+    };
+    fx_renderer.draw(&[], &empty_u, 240, 220, 1.0);
+    fx_renderer.draw_fx(Act::Idle, 1.0, 1.0, head_xy, "FF3366", 1.0);
+    let (idle_lit, _, _, _) = count_fx(fx_renderer.pixels());
+    fx_renderer.draw_fx(Act::Purr, 1.0, 1.0, head_xy, "FF3366", 1.0);
+    let (purr_lit, purr_red, _, purr_white) = count_fx(fx_renderer.pixels());
+    fx_renderer.draw(&[], &empty_u, 240, 220, 1.0);
+    fx_renderer.draw_fx(Act::Fall, 1.2, 1.2, head_xy, "33CCFF", 1.0);
+    let (fall_lit, _, fall_blue, fall_white) = count_fx(fx_renderer.pixels());
+    check(
+        "draw_fx renders purr hearts and fall stars",
+        idle_lit == 0
+            && purr_lit > 40
+            && purr_red > 15
+            && purr_white > 10
+            && fall_lit > 40
+            && fall_blue > 15
+            && fall_white > 10,
+        &mut ok,
+    );
+
     println!("RESULT {}", if ok { "PASS" } else { "FAIL" });
     ok
 }

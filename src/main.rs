@@ -415,6 +415,7 @@ impl App {
                 );
                 self.renderer.draw(&rig.prims, &rig.u, w as u32, h as u32, z as f32);
                 self.renderer.draw_taps(act, self.follower.anim.t, self.follower.anim.heading, rig.paw, z as f32);
+                self.renderer.draw_fx(act, self.follower.anim.t, self.follower.anim.time, glam::Vec2::new(rig.u.head_c[0], rig.u.head_c[1]), &style.accent, z as f32);
                 self.renderer.present(self.overlay.hwnd, x, y, w, h, self.model.settings.opacity);
                 self.last_draw = Instant::now();
                 self.last_draw_rect = rect;

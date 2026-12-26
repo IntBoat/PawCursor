@@ -2073,6 +2073,7 @@ pub fn tick(dt: f32, model: &Model) {
         let spinner = if p.anim.act == Act::Loading { frac(p.anim.time * 1.1) } else { -1.0 };
         let rig = build_rig(p.anim.pose, style, p.anim.heading + p.anim.spin(), p.anim.eyes(), spinner, p.anim.time, 0.0);
         p.renderer.draw(&rig.prims, &rig.u, w, h, scale);
+        p.renderer.draw_fx(p.anim.act, p.anim.t, p.anim.time, glam::Vec2::new(rig.u.head_c[0], rig.u.head_c[1]), &style.accent, scale);
         p.lines = rig.bones;
         unsafe { let _ = InvalidateRect(Some(p.hwnd), None, false); }
     });

@@ -1110,7 +1110,7 @@ pub fn build_rig(
         acc: hex_to_rgba(&s.accessory_color),
         p1: [s.pattern as u8 as f32, 3.4 * s.outline_width, eyes as u8 as f32, pose.eye_open],
         p2: [pose.mouth, spinner, if s.nose { 1.0 } else { 0.0 }, s.eye_size],
-        p3: [0.17 * shadow, s.pupil_size, s.animal.index() as f32, 0.0],
+        p3: [0.17 * shadow, s.pupil_size, s.animal.index() as f32, if s.accessory == Accessory::Collar { 1.0 } else { 0.0 }],
     };
 
     let lead = clamp01((fr.x - fl.x) / 12.0 + 0.5);
