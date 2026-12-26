@@ -73,9 +73,11 @@ struct App {
     freq: i64,
     last: i64,
     last_vol: Instant,
-    last_vol_level: Option<f32>,
+    last_vol_state: Option<(f32, bool)>,
+    last_vol_key_at: Instant,
     last_busy: Instant,
     busy: bool,
+    bubble_text: String,
     bubble_until: Instant,
     prev_act: Act,
     last_save: Instant,
@@ -135,9 +137,11 @@ impl App {
             freq,
             last,
             last_vol: Instant::now(),
-            last_vol_level: platform::volume_level(),
+            last_vol_state: platform::volume_state(),
+            last_vol_key_at: Instant::now() - Duration::from_secs(1),
             last_busy: Instant::now() - Duration::from_secs(1),
             busy: false,
+            bubble_text: String::new(),
             bubble_until: Instant::now(),
             prev_act: Act::Idle,
             last_save: Instant::now(),
@@ -202,6 +206,7 @@ impl App {
             self.overlay.show(false);
             self.overlay.hide_bubble();
             let _ = platform::take_counts();
+            let _ = platform::take_volume_keys();
             if !modal && self.model.dirty && self.last_save.elapsed() > Duration::from_secs(1) {
                 self.model.save();
                 self.last_save = Instant::now();
@@ -210,16 +215,27 @@ impl App {
         }
 
         let (lc, rc, oc, sc, keys) = platform::take_counts();
-        let volume = if self.last_vol.elapsed() > Duration::from_millis(250) {
+        let (vu, vd, vm) = platform::take_volume_keys();
+        let volume = if vu > 0 {
+            self.last_vol_key_at = Instant::now();
+            Some(1.0)
+        } else if vd > 0 || vm > 0 {
+            self.last_vol_key_at = Instant::now();
+            Some(0.0)
+        } else if self.last_vol.elapsed() > Duration::from_millis(200) {
             self.last_vol = Instant::now();
-            let cur = platform::volume_level();
-            let changed = match (self.last_vol_level, cur) {
-                (Some(prev), Some(now)) => (now - prev).abs() > 0.005,
-                _ => false,
+            let cur = platform::volume_state();
+            let ev = match (self.last_vol_state, cur) {
+                (Some(prev), Some(cur)) => {
+                    platform::wasapi_volume_event(self.last_vol_key_at.elapsed(), prev, cur)
+                }
+                _ => None,
             };
-            self.last_vol_level = cur;
-            if changed { cur } else { None }
-        } else { None };
+            self.last_vol_state = cur;
+            ev
+        } else {
+            None
+        };
         let (cx, cy) = platform::cursor_pos();
         let mouse_moved = if self.typing {
             (cx - self.typing_mouse.0).abs() + (cy - self.typing_mouse.1).abs() > 24
@@ -338,12 +354,11 @@ impl App {
         self.follower.run_speed = self.model.settings.run_speed;
         self.follower.step(dt, sample);
 
+        let (z, w, h) = cat_box(self.scale, self.follower.size * self.follower.shrink);
         if let Some(cue) = self.follower.cue {
             sound::play(cue, self.model.current().animal, self.model.settings.sounds, self.model.settings.sound_volume);
             if cue == Act::Fall {
-                let sx = (self.follower.pos.x as f64 * self.scale) as i32;
-                let sy = (-self.follower.pos.y as f64 * self.scale) as i32;
-                self.overlay.show_bubble(&self.model.current().word, sx - 80, sy - 120);
+                self.bubble_text = self.model.current().word.clone();
                 self.bubble_until = Instant::now() + Duration::from_millis(900);
             }
         }
@@ -354,29 +369,39 @@ impl App {
                 self.model.settings.sounds,
                 self.model.settings.sound_volume,
             );
-            let sx = (self.follower.pos.x as f64 * self.scale) as i32;
-            let sy = (-self.follower.pos.y as f64 * self.scale) as i32;
-            self.overlay.show_bubble(&self.model.current().word, sx - 80, sy - 120);
-            self.bubble_until = Instant::now() + Duration::from_millis(900);
+            self.bubble_until = Instant::now();
         }
-        if Instant::now() > self.bubble_until { self.overlay.hide_bubble(); }
         if self.follower.anim.act != self.prev_act && self.follower.anim.act == Act::Sleep {
-            let sx = (self.follower.pos.x as f64 * self.scale) as i32;
-            let sy = (-self.follower.pos.y as f64 * self.scale) as i32;
-            self.overlay.show_bubble("Zzz", sx - 40, sy - 110);
+            self.bubble_text = "Zzz".to_string();
             self.bubble_until = Instant::now() + Duration::from_secs(2);
         }
         self.prev_act = self.follower.anim.act;
 
+        let sx = (self.follower.pos.x as f64 * self.scale) as i32;
+        let sy = (-self.follower.pos.y as f64 * self.scale) as i32;
+        let head_offset = (115.0 * z).round() as i32;
+        let meow_lvl = self.follower.anim.meow_level();
+        if self.follower.anim.meow_active() && meow_lvl > 0.05 {
+            let loud = self.follower.anim.meow_loud();
+            let word = overlay::format_meow_word(&self.model.current().word, loud);
+            let bscale = self.scale as f32 * (0.78 + (1.0 - 0.78) * loud.clamp(0.0, 1.0));
+            let alpha = pose::smooth(meow_lvl / 0.35);
+            self.overlay.update_bubble(&word, sx, sy - head_offset, bscale, alpha);
+        } else if Instant::now() <= self.bubble_until && !self.bubble_text.is_empty() {
+            self.overlay.update_bubble(&self.bubble_text, sx, sy - head_offset, self.scale as f32, 1.0);
+        } else {
+            self.overlay.hide_bubble();
+        }
+
         let show = self.model.settings.enabled;
         self.overlay.show(show);
         if show {
-            let (z, w, h) = cat_box(self.scale, self.follower.size * self.follower.shrink);
             let x = (self.follower.pos.x as f64 * self.scale - ORIGIN_U.x as f64 * z).floor() as i32;
             let y = (-self.follower.pos.y as f64 * self.scale + ORIGIN_U.y as f64 * z).ceil() as i32 - h;
             let rect = (x, y, w, h);
             let act = self.follower.anim.act;
             let calm = matches!(act, Act::Sit | Act::Sleep)
+                && !self.follower.anim.meow_active()
                 && rect == self.last_draw_rect
                 && act == self.last_draw_act
                 && !self.model.dirty

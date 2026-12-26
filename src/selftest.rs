@@ -435,6 +435,39 @@ pub fn run() -> bool {
     let (vu, vd, vm) = crate::platform::take_volume_keys();
     check("take_volume_keys drains cleanly", vu == 0 && vd == 0 && vm == 0, &mut ok);
 
+    // Volume key + WASAPI deduplication prevents double-triggering
+    check(
+        "wasapi_volume_event deduplicates after key and maps direction",
+        crate::platform::wasapi_volume_event(std::time::Duration::from_millis(100), (0.4, false), (0.5, false)).is_none()
+            && crate::platform::wasapi_volume_event(std::time::Duration::from_millis(400), (0.4, false), (0.5, false)) == Some(1.0)
+            && crate::platform::wasapi_volume_event(std::time::Duration::from_millis(400), (0.5, false), (0.4, false)) == Some(0.0)
+            && crate::platform::wasapi_volume_event(std::time::Duration::from_millis(400), (0.5, false), (0.5, true)) == Some(0.0)
+            && crate::platform::wasapi_volume_event(std::time::Duration::from_millis(400), (0.5, true), (0.5, false)) == Some(0.0)
+            && crate::platform::wasapi_volume_event(std::time::Duration::from_millis(400), (0.5, false), (0.502, false)).is_none(),
+        &mut ok,
+    );
+    // Bubble word formatting & monitor work-area clamping
+    check(
+        "format_meow_word adds bang only when loud",
+        crate::overlay::format_meow_word("MEOW", 1.0) == "MEOW!"
+            && crate::overlay::format_meow_word("MEOW!", 1.0) == "MEOW!"
+            && crate::overlay::format_meow_word("MEOW!", 0.0) == "MEOW"
+            && crate::overlay::format_meow_word("喵", 1.0) == "喵!"
+            && crate::overlay::format_meow_word("喵！", 0.0) == "喵"
+            && crate::overlay::format_meow_word("", 0.0) == "MEOW"
+            && crate::overlay::format_meow_word("!", 1.0) == "MEOW!",
+        &mut ok,
+    );
+    let wa = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+    let tiny = windows::Win32::Foundation::RECT { left: 10, top: 20, right: 100, bottom: 50 };
+    check(
+        "clamp_bubble_pos stays inside monitor work area",
+        crate::overlay::clamp_bubble_pos(-50, -30, 160, 48, wa) == (4, 4)
+            && crate::overlay::clamp_bubble_pos(1850, 1020, 160, 48, wa) == (1756, 988)
+            && crate::overlay::clamp_bubble_pos(0, 0, 160, 48, tiny) == (14, 24),
+        &mut ok,
+    );
+
     println!("RESULT {}", if ok { "PASS" } else { "FAIL" });
     ok
 }

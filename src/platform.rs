@@ -437,6 +437,24 @@ pub fn take_volume_keys() -> (i32, i32, i32) {
     )
 }
 
+/// Maps a WASAPI `(level, muted)` transition to a meow loudness cue (`1.0` loud, `0.0` soft),
+/// suppressing duplicate events within 350ms of a hardware volume key press.
+pub fn wasapi_volume_event(
+    since_key: std::time::Duration,
+    prev: (f32, bool),
+    cur: (f32, bool),
+) -> Option<f32> {
+    if since_key <= std::time::Duration::from_millis(350) {
+        return None;
+    }
+    let (pv, pm) = prev;
+    let (nv, nm) = cur;
+    if (nv - pv).abs() <= 0.005 && nm == pm {
+        return None;
+    }
+    Some(if nv > pv + 0.005 && !nm { 1.0 } else { 0.0 })
+}
+
 struct VolumeCache {
     enumerator: IMMDeviceEnumerator,
     endpoint: Option<(String, IAudioEndpointVolume)>,
