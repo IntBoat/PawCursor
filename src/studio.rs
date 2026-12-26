@@ -394,8 +394,9 @@ fn slider_update(hwnd: HWND, f: impl FnOnce(&mut SliderState)) -> SliderState {
 
 unsafe fn notify_slider(hwnd: HWND, code: u32) {
     unsafe {
+        if !is_open() { return; }
         let parent = GetParent(hwnd).unwrap_or_default();
-        if !parent.0.is_null() {
+        if !parent.0.is_null() && IsWindow(Some(parent)).as_bool() {
             let _ = SendMessageW(parent, WM_HSCROLL, Some(WPARAM(code as usize)), Some(LPARAM(hwnd.0 as isize)));
         }
     }
@@ -1086,11 +1087,16 @@ unsafe extern "system" fn slider_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             WM_CAPTURECHANGED => {
                 let key = hwnd.0 as isize;
-                SLIDERS.with(|s| {
+                let was_dragging = SLIDERS.with(|s| {
                     if let Some(st) = s.borrow_mut().iter_mut().find(|st| st.hwnd == key) {
-                        st.dragging = false;
+                        std::mem::replace(&mut st.dragging, false)
+                    } else {
+                        false
                     }
                 });
+                if was_dragging {
+                    notify_slider(hwnd, SB_ENDSCROLL.0 as u32);
+                }
                 LRESULT(0)
             }
             WM_KEYDOWN => {
