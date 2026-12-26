@@ -37,10 +37,8 @@ pub struct Renderer {
     tex: ID3D11Texture2D,
     prim_cb: ID3D11Buffer,
     uni_cb: ID3D11Buffer,
-    vs: ID3D11VertexShader,
-    ps: ID3D11PixelShader,
-    blend: ID3D11BlendState,
     hdc: HDC,
+    old_obj: HGDIOBJ,
     hbitmap: HBITMAP,
     bits: *mut core::ffi::c_void,
     rt_w: u32,
@@ -98,7 +96,7 @@ fn make_targets(device: &ID3D11Device, w: u32, h: u32) -> (ID3D11Texture2D, ID3D
     }
 }
 
-fn make_dib(hdc: HDC, w: i32, h: i32) -> (HBITMAP, *mut core::ffi::c_void) {
+fn make_dib(hdc: HDC, w: i32, h: i32) -> (HBITMAP, *mut core::ffi::c_void, HGDIOBJ) {
     unsafe {
         let bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -114,8 +112,8 @@ fn make_dib(hdc: HDC, w: i32, h: i32) -> (HBITMAP, *mut core::ffi::c_void) {
         };
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let hbitmap = CreateDIBSection(Some(hdc), &bi, DIB_RGB_COLORS, &mut bits, None, 0).expect("CreateDIBSection");
-        let _ = SelectObject(hdc, HGDIOBJ(hbitmap.0));
-        (hbitmap, bits)
+        let prev = SelectObject(hdc, HGDIOBJ(hbitmap.0));
+        (hbitmap, bits, prev)
     }
 }
 
@@ -170,19 +168,26 @@ impl Renderer {
             device.CreateBlendState(&bd2, Some(&mut blend)).expect("blend");
             let blend = blend.unwrap();
 
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&vs, None);
+            ctx.PSSetShader(&ps, None);
+            ctx.PSSetConstantBuffers(0, Some(&[Some(uni_cb.clone()), Some(prim_cb.clone())]));
+            ctx.OMSetBlendState(&blend, None, 0xffffffff);
+
             let hdc = CreateCompatibleDC(None);
-            let (hbitmap, bits) = make_dib(hdc, 240, 220);
-            Self { device, ctx, rt, rtex, tex, prim_cb, uni_cb, vs, ps, blend, hdc, hbitmap, bits, rt_w: 240, rt_h: 220 }
+            let (hbitmap, bits, old_obj) = make_dib(hdc, 240, 220);
+            Self { device, ctx, rt, rtex, tex, prim_cb, uni_cb, hdc, old_obj, hbitmap, bits, rt_w: 240, rt_h: 220 }
         }
     }
 
     fn ensure_size(&mut self, w: u32, h: u32) {
         if w == self.rt_w && h == self.rt_h { return; }
         let (rtex, tex, rt) = make_targets(&self.device, w, h);
+        // Select the new DIB before deleting the old one (GDI refuses to delete a selected bitmap).
+        let (hbitmap, bits, prev) = make_dib(self.hdc, w as i32, h as i32);
         unsafe {
-            if !self.hbitmap.0.is_null() { let _ = DeleteObject(HGDIOBJ(self.hbitmap.0)); }
+            if !prev.0.is_null() { let _ = DeleteObject(prev); }
         }
-        let (hbitmap, bits) = make_dib(self.hdc, w as i32, h as i32);
         self.rtex = rtex;
         self.tex = tex;
         self.rt = rt;
@@ -195,34 +200,30 @@ impl Renderer {
     pub fn draw(&mut self, prims: &[Prim], uni: &Uniforms, w: u32, h: u32, scale: f32) {
         if w == 0 || h == 0 { return; }
         self.ensure_size(w, h);
+        let n = prims.len().min(PRIM_CAP);
         let mut uni = *uni;
         uni.view[0] = scale;
         uni.view[1] = h as f32;
+        uni.view[2] = n as f32;
         unsafe {
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            self.ctx.Map(&self.prim_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map)).ok();
-            if !map.pData.is_null() {
-                let dst = std::slice::from_raw_parts_mut(map.pData as *mut Prim, PRIM_CAP);
-                dst.fill(Prim::default());
-                let n = prims.len().min(PRIM_CAP);
-                dst[..n].copy_from_slice(&prims[..n]);
+            if self.ctx.Map(&self.prim_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map)).is_ok() {
+                if !map.pData.is_null() && n > 0 {
+                    let dst = std::slice::from_raw_parts_mut(map.pData as *mut Prim, n);
+                    dst.copy_from_slice(&prims[..n]);
+                }
+                self.ctx.Unmap(&self.prim_cb, 0);
             }
-            self.ctx.Unmap(&self.prim_cb, 0);
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            self.ctx.Map(&self.uni_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map)).ok();
-            if !map.pData.is_null() {
-                std::ptr::copy_nonoverlapping(&uni as *const Uniforms as *const u8, map.pData as *mut u8, std::mem::size_of::<Uniforms>());
+            if self.ctx.Map(&self.uni_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map)).is_ok() {
+                if !map.pData.is_null() {
+                    std::ptr::copy_nonoverlapping(&uni as *const Uniforms as *const u8, map.pData as *mut u8, std::mem::size_of::<Uniforms>());
+                }
+                self.ctx.Unmap(&self.uni_cb, 0);
             }
-            self.ctx.Unmap(&self.uni_cb, 0);
 
             let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
             self.ctx.RSSetViewports(Some(&[vp]));
-            self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.ctx.VSSetShader(&self.vs, None);
-            self.ctx.PSSetShader(&self.ps, None);
-            self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.uni_cb.clone())]));
-            self.ctx.PSSetConstantBuffers(1, Some(&[Some(self.prim_cb.clone())]));
-            self.ctx.OMSetBlendState(&self.blend, None, 0xffffffff);
             let clear = [0.0f32; 4];
             self.ctx.ClearRenderTargetView(&self.rt, &clear);
             self.ctx.OMSetRenderTargets(Some(&[Some(self.rt.clone())]), None);
@@ -231,19 +232,21 @@ impl Renderer {
             self.ctx.CopyResource(&self.tex, &self.rtex);
 
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            if self.ctx.Map(&self.tex, 0, D3D11_MAP_READ, 0, Some(&mut map)).is_ok() && !map.pData.is_null() {
-                let dst = self.bits as *mut u8;
-                let row_bytes = w as usize * 4;
-                let pitch = map.RowPitch as usize;
-                if pitch == row_bytes {
-                    std::ptr::copy_nonoverlapping(map.pData as *const u8, dst, row_bytes * h as usize);
-                } else {
-                    for row in 0..h as usize {
-                        std::ptr::copy_nonoverlapping((map.pData as *const u8).add(row * pitch), dst.add(row * row_bytes), row_bytes);
+            if self.ctx.Map(&self.tex, 0, D3D11_MAP_READ, 0, Some(&mut map)).is_ok() {
+                if !map.pData.is_null() {
+                    let dst = self.bits as *mut u8;
+                    let row_bytes = w as usize * 4;
+                    let pitch = map.RowPitch as usize;
+                    if pitch == row_bytes {
+                        std::ptr::copy_nonoverlapping(map.pData as *const u8, dst, row_bytes * h as usize);
+                    } else {
+                        for row in 0..h as usize {
+                            std::ptr::copy_nonoverlapping((map.pData as *const u8).add(row * pitch), dst.add(row * row_bytes), row_bytes);
+                        }
                     }
                 }
+                self.ctx.Unmap(&self.tex, 0);
             }
-            self.ctx.Unmap(&self.tex, 0);
         }
     }
 
@@ -303,6 +306,9 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         unsafe {
+            if !self.hdc.0.is_null() && !self.old_obj.0.is_null() {
+                let _ = SelectObject(self.hdc, self.old_obj);
+            }
             if !self.hbitmap.0.is_null() { let _ = DeleteObject(HGDIOBJ(self.hbitmap.0)); }
             if !self.hdc.0.is_null() { let _ = DeleteDC(self.hdc); }
         }

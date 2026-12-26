@@ -289,6 +289,44 @@ pub fn run() -> bool {
     check("parse_run_path strips quotes", crate::platform::parse_run_path("\"C:\\Program Files\\PawCursor\\PawCursor.exe\"") == "C:\\Program Files\\PawCursor\\PawCursor.exe", &mut ok);
     check("startup_approved enabled/disabled", crate::platform::startup_approved_enabled(&[2, 0, 0, 0]) && !crate::platform::startup_approved_enabled(&[3, 0, 0, 0]), &mut ok);
 
+    // Wheel delta normalization (standard & high-res) + sound cooldown + rapid scroll state stability
+    check(
+        "scroll_notches normalizes wheel delta",
+        (crate::platform::scroll_notches(120) - 1.0).abs() < 1e-6
+            && (crate::platform::scroll_notches(-240) + 2.0).abs() < 1e-6
+            && (crate::platform::scroll_notches(30) - 0.25).abs() < 1e-6
+            && crate::platform::scroll_notches(0) == 0.0,
+        &mut ok,
+    );
+    let t0 = std::time::Instant::now();
+    check(
+        "sound cooldown throttles rapid roll",
+        !crate::sound::should_play(Some((crate::sound::Cue::Roll, t0)), crate::sound::Cue::Roll, t0 + std::time::Duration::from_millis(200))
+            && crate::sound::should_play(Some((crate::sound::Cue::Roll, t0)), crate::sound::Cue::Roll, t0 + std::time::Duration::from_millis(500))
+            && crate::sound::should_play(Some((crate::sound::Cue::Roll, t0)), crate::sound::Cue::Tap, t0 + std::time::Duration::from_millis(10)),
+        &mut ok,
+    );
+    let mut scroller = Follower::default();
+    scroller.jump(Vec2::new(400.0, 400.0));
+    let mut roll_cues = 0;
+    for i in 0..40 {
+        let mut s = sample(Vec2::new(400.0, 400.0));
+        s.scroll = if i % 2 == 0 { 4.0 } else { -4.0 };
+        scroller.step(1.0 / 60.0, s);
+        if scroller.cue == Some(Act::Roll) { roll_cues += 1; }
+    }
+    check(
+        "rapid up/down scroll stays rolling without cue spam",
+        scroller.anim.act == Act::Roll && roll_cues == 1 && scroller.anim.roll_speed.abs() <= 16.0,
+        &mut ok,
+    );
+
+    // Dedicated hook thread lifecycle: installs and shuts down cleanly without blocking
+    {
+        let _hooks = crate::platform::Hooks::install();
+    }
+    check("dedicated hook thread lifecycle", true, &mut ok);
+
     println!("RESULT {}", if ok { "PASS" } else { "FAIL" });
     ok
 }

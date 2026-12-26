@@ -1,11 +1,14 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use windows::Win32::{
-    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
     Graphics::Gdi::{
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CreateBitmap, CreateDIBSection, CreateSolidBrush,
-        DIB_RGB_COLORS, DeleteObject, DrawTextW, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FillRect,
-        GetDC, HBRUSH, HGDIOBJ, ReleaseDC, SetBkMode, SetTextColor, TRANSPARENT,
+        AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
+        CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE,
+        DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE, FW_SEMIBOLD, GdiFlush, GetDC,
+        HBRUSH, HGDIOBJ, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+        TRANSPARENT,
     },
     UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_WIN, RegisterHotKey, UnregisterHotKey},
     UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW},
@@ -265,22 +268,86 @@ impl Overlay {
     }
 
     pub fn show_bubble(&self, text: &str, x: i32, y: i32) {
+        const W: i32 = 160;
+        const H: i32 = 48;
         self.bubble_visible.set(true);
         unsafe {
-            let _ = MoveWindow(self.bubble, x, y, 160, 48, false);
-            let _ = ShowWindow(self.bubble, SW_SHOWNA);
-            let hdc = GetDC(Some(self.bubble));
-            if !hdc.0.is_null() {
-                let brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0xFFFFFF));
-                let mut rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 160, bottom: 48 };
-                let _ = FillRect(hdc, &rect, brush);
-                let _ = SetBkMode(hdc, TRANSPARENT);
-                let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x3B291E));
-                let mut wide = wide(text);
-                let _ = DrawTextW(hdc, &mut wide, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                let _ = DeleteObject(HGDIOBJ(brush.0));
-                let _ = ReleaseDC(Some(self.bubble), hdc);
+            let screen = GetDC(None);
+            let mem = CreateCompatibleDC(Some(screen));
+            let bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: W,
+                    biHeight: -H,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let Ok(bmp) = CreateDIBSection(Some(mem), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(mem);
+                let _ = ReleaseDC(None, screen);
+                return;
+            };
+            let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
+            if !bits.is_null() {
+                let px = std::slice::from_raw_parts_mut(bits as *mut u8, (W * H * 4) as usize);
+                px.fill(0xFF);
+                let face = wide("Segoe UI");
+                let font = CreateFontW(
+                    18, 0, 0, 0, FW_SEMIBOLD.0 as i32, 0, 0, 0, DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                    (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, PCWSTR(face.as_ptr()),
+                );
+                let old_font = if !font.0.is_null() { Some(SelectObject(mem, HGDIOBJ(font.0))) } else { None };
+                let _ = SetBkMode(mem, TRANSPARENT);
+                let _ = SetTextColor(mem, COLORREF(0x003B291E));
+                let mut rect = RECT { left: 8, top: 4, right: W - 8, bottom: H - 4 };
+                let mut wtext = wide(text);
+                let _ = DrawTextW(mem, &mut wtext, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                let _ = GdiFlush();
+                if let Some(prev) = old_font { SelectObject(mem, prev); }
+                if !font.0.is_null() { let _ = DeleteObject(HGDIOBJ(font.0)); }
+
+                // Apply rounded-pill alpha mask & subtle warm border (GDI zeros alpha on text pixels).
+                let hw = W as f32 * 0.5 - 2.0;
+                let hh = H as f32 * 0.5 - 2.0;
+                let rad = 14.0f32;
+                for py in 0..H {
+                    for px_i in 0..W {
+                        let qx = (px_i as f32 + 0.5 - W as f32 * 0.5).abs() - (hw - rad);
+                        let qy = (py as f32 + 0.5 - H as f32 * 0.5).abs() - (hh - rad);
+                        let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad;
+                        let a_bg = (0.5 - d).clamp(0.0, 1.0) * 0.96;
+                        let idx = ((py * W + px_i) * 4) as usize;
+                        if a_bg <= 0.001 {
+                            px[idx..idx + 4].fill(0);
+                        } else {
+                            let border = ((d + 1.5) / 1.5).clamp(0.0, 1.0);
+                            let b = px[idx] as f32 * (1.0 - border) + 217.0 * border;
+                            let g = px[idx + 1] as f32 * (1.0 - border) + 225.0 * border;
+                            let r = px[idx + 2] as f32 * (1.0 - border) + 234.0 * border;
+                            px[idx] = (b * a_bg).round() as u8;
+                            px[idx + 1] = (g * a_bg).round() as u8;
+                            px[idx + 2] = (r * a_bg).round() as u8;
+                            px[idx + 3] = (255.0 * a_bg).round() as u8;
+                        }
+                    }
+                }
             }
+            let dst = POINT { x, y };
+            let size = SIZE { cx: W, cy: H };
+            let src = POINT { x: 0, y: 0 };
+            let bf = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, BlendFlags: 0 };
+            let _ = UpdateLayeredWindow(self.bubble, None, Some(&dst), Some(&size), Some(mem), Some(&src), COLORREF(0), Some(&bf), ULW_ALPHA);
+            let _ = ShowWindow(self.bubble, SW_SHOWNA);
+            SelectObject(mem, old_bmp);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(mem);
+            let _ = ReleaseDC(None, screen);
         }
     }
 

@@ -1260,14 +1260,15 @@ unsafe extern "system" fn preview_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     unsafe {
         match msg {
             WM_LBUTTONDOWN => {
-                PREVIEW.with(|p| { if let Some(p) = p.borrow_mut().as_mut() { p.drag = Some((lp.0 as i32) & 0xffff); } });
+                let x = (lp.0 as i32 & 0xffff) as i16 as i32;
+                PREVIEW.with(|p| { if let Some(p) = p.borrow_mut().as_mut() { p.drag = Some(x); } });
                 let _ = SetCapture(hwnd);
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
                 PREVIEW.with(|cell| {
                     if let Some(p) = cell.borrow_mut().as_mut() && let Some(prev) = p.drag {
-                        let x = (lp.0 as i32) & 0xffff;
+                        let x = (lp.0 as i32 & 0xffff) as i16 as i32;
                         p.anim.heading = crate::pose::wrap_angle(p.anim.heading + (x - prev) as f32 * 0.014);
                         p.drag = Some(x);
                     }

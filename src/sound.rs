@@ -1,14 +1,80 @@
 use crate::model::Animal;
 use crate::pose::Act;
 use std::f32::consts::TAU;
-use std::sync::{Arc, Mutex, OnceLock};
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FLAGS, SND_MEMORY, SND_NODEFAULT};
 use windows::core::PCWSTR;
 
 const SR: u32 = 22_050;
-type SoundCache = Vec<(Cue, u8, Arc<Vec<u8>>)>;
-static ACTIVE: OnceLock<Mutex<Option<Arc<Vec<u8>>>>> = OnceLock::new();
-static CACHE: OnceLock<Mutex<SoundCache>> = OnceLock::new();
+
+struct AudioWorker {
+    pending: Mutex<Option<(Cue, u8)>>,
+    cv: Condvar,
+}
+
+static WORKER: OnceLock<Arc<AudioWorker>> = OnceLock::new();
+static LAST_CUE: OnceLock<Mutex<Option<(Cue, Instant)>>> = OnceLock::new();
+
+pub fn cue_cooldown(cue: Cue) -> Duration {
+    match cue {
+        Cue::Roll => Duration::from_millis(450),
+        Cue::Tap | Cue::Tap2 => Duration::from_millis(30),
+        _ => Duration::from_millis(120),
+    }
+}
+
+pub fn should_play(last: Option<(Cue, Instant)>, cue: Cue, now: Instant) -> bool {
+    match last {
+        Some((prev, at)) if prev == cue => now.saturating_duration_since(at) >= cue_cooldown(cue),
+        _ => true,
+    }
+}
+
+fn worker() -> &'static Arc<AudioWorker> {
+    WORKER.get_or_init(|| {
+        let state = Arc::new(AudioWorker {
+            pending: Mutex::new(None),
+            cv: Condvar::new(),
+        });
+        let bg = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("paw-audio".into())
+            .spawn(move || {
+                let mut cache: Vec<(Cue, u8, Arc<Vec<u8>>)> = Vec::new();
+                let mut active: Option<Arc<Vec<u8>>> = None;
+                loop {
+                    let next = {
+                        let mut guard = bg.pending.lock().unwrap();
+                        while guard.is_none() {
+                            guard = bg.cv.wait(guard).unwrap();
+                        }
+                        guard.take()
+                    };
+                    let Some((cue, vol_key)) = next else { continue };
+                    let wav = if let Some((_, _, hit)) = cache.iter().find(|(c, v, _)| *c == cue && *v == vol_key) {
+                        Arc::clone(hit)
+                    } else {
+                        let built = Arc::new(synthesize(cue, vol_key as f64 / 100.0));
+                        if cache.len() >= 16 { cache.remove(0); }
+                        cache.push((cue, vol_key, Arc::clone(&built)));
+                        built
+                    };
+                    unsafe {
+                        // Stop synchronously on the worker thread so WinMM finishes reading `active` before drop.
+                        let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
+                        let buf = active.insert(wav);
+                        let _ = PlaySoundW(
+                            PCWSTR(buf.as_ptr() as *const u16),
+                            None,
+                            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+                        );
+                    }
+                }
+            });
+        state
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cue {
@@ -210,26 +276,16 @@ pub fn synthesize(cue: Cue, volume: f64) -> Vec<u8> {
 pub fn play(act: Act, animal: Animal, enabled: bool, volume: f64) {
     if !enabled || volume <= 0.0 { return; }
     let Some(cue) = Cue::from_act(act, animal) else { return };
-    let vol_key = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
-    let wav = {
-        let mut cache = CACHE.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap();
-        if let Some((_, _, hit)) = cache.iter().find(|(c, v, _)| *c == cue && *v == vol_key) {
-            Arc::clone(hit)
-        } else {
-            let built = Arc::new(synthesize(cue, vol_key as f64 / 100.0));
-            if cache.len() >= 16 { cache.remove(0); }
-            cache.push((cue, vol_key, Arc::clone(&built)));
-            built
+    let now = Instant::now();
+    {
+        let mut last = LAST_CUE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+        if !should_play(*last, cue, now) {
+            return;
         }
-    };
-    let slot = ACTIVE.get_or_init(|| Mutex::new(None));
-    let mut guard = slot.lock().unwrap();
-    unsafe {
-        // Stop any in-flight async playback before replacing the memory buffer.
-        let _ = PlaySoundW(PCWSTR::null(), None, SND_ASYNC);
-        *guard = Some(wav);
-        if let Some(buf) = guard.as_ref() {
-            let _ = PlaySoundW(PCWSTR(buf.as_ptr() as *const u16), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-        }
+        *last = Some((cue, now));
     }
+    let vol_key = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+    let w = worker();
+    *w.pending.lock().unwrap() = Some((cue, vol_key));
+    w.cv.notify_one();
 }

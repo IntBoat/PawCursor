@@ -1,18 +1,23 @@
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::thread::JoinHandle;
 use windows::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM},
     Media::Audio::{IMMDevice, IMMDeviceEnumerator, eConsole, eRender},
     Media::Audio::Endpoints::IAudioEndpointVolume,
-    System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx},
+    System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
     System::LibraryLoader::GetModuleHandleW,
     System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_BINARY,
         REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
         RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     },
-    System::Threading::CreateMutexW,
+    System::Threading::{
+        CreateMutexW, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
+        THREAD_PRIORITY_ABOVE_NORMAL,
+    },
     Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST},
     UI::HiDpi::{
         GetDpiForMonitor, SetProcessDpiAwarenessContext, MDT_EFFECTIVE_DPI,
@@ -21,11 +26,13 @@ use windows::Win32::{
     UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON},
     UI::Accessibility::{AccessibleObjectFromWindow, IAccessible},
     UI::WindowsAndMessaging::{
-        CallNextHookEx, FindWindowW, GetCursorInfo, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowRect,
-        GetWindowThreadProcessId, GWL_EXSTYLE, IsIconic, LoadCursorW, PostMessageW, CURSORINFO, GUITHREADINFO, HHOOK, OBJID_CARET,
-        IDC_APPSTARTING, IDC_WAIT, SetWindowsHookExW, UnhookWindowsHookEx, WM_COMMAND, WS_EX_TOOLWINDOW,
-        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL,
-        WM_RBUTTONDOWN, WM_XBUTTONDOWN, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT,
+        CallNextHookEx, FindWindowW, GetCursorInfo, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
+        GetMessageW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, GWL_EXSTYLE, IsIconic,
+        LoadCursorW, PeekMessageW, PostMessageW, PostThreadMessageW, CURSORINFO, GUITHREADINFO,
+        MSG, OBJID_CARET, PM_NOREMOVE, IDC_APPSTARTING, IDC_WAIT, SetWindowsHookExW,
+        UnhookWindowsHookEx, WM_COMMAND, WM_QUIT, WS_EX_TOOLWINDOW, WH_KEYBOARD_LL, WH_MOUSE_LL,
+        WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
+        KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT,
     },
 };
 use windows::core::{Interface, PCWSTR};
@@ -35,17 +42,49 @@ pub static RIGHT_CLICKS: AtomicI32 = AtomicI32::new(0);
 pub static OTHER_CLICKS: AtomicI32 = AtomicI32::new(0);
 pub static SCROLL: AtomicI32 = AtomicI32::new(0);
 pub static KEYS: AtomicI32 = AtomicI32::new(0);
+pub static TRACK_KEYS: AtomicBool = AtomicBool::new(false);
+
+struct ComGuard(bool);
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize(); }
+        }
+    }
+}
+
+thread_local! {
+    static COM_INIT: std::cell::RefCell<Option<ComGuard>> = const { std::cell::RefCell::new(None) };
+    static BUSY_CURSORS: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
+}
+
+fn ensure_com_init() {
+    COM_INIT.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            let ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+            *guard = Some(ComGuard(ok));
+        }
+    });
+}
+
+/// Convert raw Win32 WM_MOUSEWHEEL delta sum into standard scroll notches (120 units = 1 notch).
+pub fn scroll_notches(raw_delta: i32) -> f64 {
+    raw_delta as f64 / 120.0
+}
 
 unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code >= 0 {
-        let m = unsafe { &*(l.0 as *const MSLLHOOKSTRUCT) };
         match w.0 as u32 {
             WM_LBUTTONDOWN => { LEFT_CLICKS.fetch_add(1, Ordering::Relaxed); }
             WM_RBUTTONDOWN => { RIGHT_CLICKS.fetch_add(1, Ordering::Relaxed); }
             WM_MBUTTONDOWN | WM_XBUTTONDOWN => { OTHER_CLICKS.fetch_add(1, Ordering::Relaxed); }
             WM_MOUSEWHEEL => {
+                let m = unsafe { &*(l.0 as *const MSLLHOOKSTRUCT) };
                 let d = ((m.mouseData >> 16) as i16) as i32;
-                SCROLL.fetch_add(if d > 0 { 1 } else { -1 }, Ordering::Relaxed);
+                if d != 0 {
+                    SCROLL.fetch_add(d, Ordering::Relaxed);
+                }
             }
             _ => {}
         }
@@ -66,7 +105,7 @@ fn typing_key(vk: u32) -> bool {
 }
 
 unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code >= 0 {
+    if code >= 0 && TRACK_KEYS.load(Ordering::Relaxed) {
         let k = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
         if matches!(w.0 as u32, 0x100 | 0x104) && typing_key(k.vkCode) {
             KEYS.fetch_add(1, Ordering::Relaxed);
@@ -75,22 +114,41 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
-pub struct Hooks { mouse: HHOOK, key: HHOOK }
+/// Runs WH_MOUSE_LL / WH_KEYBOARD_LL on a dedicated message-only thread so render/sleep/audio
+/// work on the main thread can never stall Windows input dispatch or trigger hook timeout beeps.
+pub struct Hooks {
+    tid: u32,
+    thread: Option<JoinHandle<()>>,
+}
 impl Hooks {
     pub fn install() -> Self {
-        unsafe {
-            let hmod = windows::Win32::Foundation::HINSTANCE(module().0);
-            let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), Some(hmod), 0).unwrap_or_default();
-            let key = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), Some(hmod), 0).unwrap_or_default();
-            Self { mouse, key }
-        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<u32>(1);
+        let thread = std::thread::Builder::new()
+            .name("paw-hooks".into())
+            .spawn(move || unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                let hmod = windows::Win32::Foundation::HINSTANCE(module().0);
+                let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), Some(hmod), 0).unwrap_or_default();
+                let key = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), Some(hmod), 0).unwrap_or_default();
+                let _ = tx.send(GetCurrentThreadId());
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+                if !mouse.0.is_null() { let _ = UnhookWindowsHookEx(mouse); }
+                if !key.0.is_null() { let _ = UnhookWindowsHookEx(key); }
+            })
+            .ok();
+        let tid = rx.recv().unwrap_or(0);
+        Self { tid, thread }
     }
 }
 impl Drop for Hooks {
     fn drop(&mut self) {
-        unsafe {
-            if !self.mouse.0.is_null() { let _ = UnhookWindowsHookEx(self.mouse); }
-            if !self.key.0.is_null() { let _ = UnhookWindowsHookEx(self.key); }
+        if self.tid != 0 {
+            unsafe { let _ = PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0)); }
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
         }
     }
 }
@@ -123,9 +181,19 @@ pub fn cursor_busy() -> bool {
         if GetCursorInfo(&mut info).is_err() {
             return false;
         }
-        let wait = LoadCursorW(None, IDC_WAIT).unwrap_or_default();
-        let starting = LoadCursorW(None, IDC_APPSTARTING).unwrap_or_default();
-        info.hCursor == wait || info.hCursor == starting
+        let (wait, starting) = BUSY_CURSORS.with(|cell| {
+            if let Some(pair) = cell.get() {
+                pair
+            } else {
+                let w = LoadCursorW(None, IDC_WAIT).unwrap_or_default().0 as isize;
+                let s = LoadCursorW(None, IDC_APPSTARTING).unwrap_or_default().0 as isize;
+                let pair = (w, s);
+                cell.set(Some(pair));
+                pair
+            }
+        });
+        let cur = info.hCursor.0 as isize;
+        cur != 0 && (cur == wait || cur == starting)
     }
 }
 
@@ -250,8 +318,8 @@ pub fn beside_caret(kx: i32, ky: i32, kw: i32, kh: i32, w: i32, h: i32, work: wi
 }
 
 pub fn caret_rect() -> Option<(i32, i32, i32, i32)> {
+    ensure_com_init();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let fg = GetForegroundWindow();
         let rc = window_rect(fg)?;
         let tid = GetWindowThreadProcessId(fg, None);
@@ -343,8 +411,8 @@ pub fn volume_level() -> Option<f32> {
             }
             *guard = None;
         }
+        ensure_com_init();
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let enumerator: IMMDeviceEnumerator = CoCreateInstance(&IMMDeviceEnumerator::IID, None, CLSCTX_ALL).ok()?;
             let device: IMMDevice = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
             let vol: IAudioEndpointVolume = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;

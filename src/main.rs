@@ -22,8 +22,16 @@ use std::env;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use windows::Win32::{
+    Foundation::{CloseHandle, HANDLE},
     System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
-    UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SetCursor, TranslateMessage},
+    System::Threading::{
+        CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+    },
+    UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+        SetCursor, TranslateMessage,
+    },
 };
 
 fn cat_box(scale: f64, size: f64) -> (f64, i32, i32) {
@@ -66,6 +74,8 @@ struct App {
     last: i64,
     last_vol: Instant,
     last_vol_level: Option<f32>,
+    last_busy: Instant,
+    busy: bool,
     bubble_until: Instant,
     prev_act: Act,
     last_save: Instant,
@@ -102,6 +112,7 @@ impl App {
         TRAY_ENABLED.store(model.settings.enabled, Ordering::Relaxed);
         let mut follower = Follower::default();
         follower.size = model.settings.size / 100.0;
+        platform::TRACK_KEYS.store(model.settings.hide_typing || model.settings.follow_caret, Ordering::Relaxed);
         let (mx, my) = platform::cursor_pos();
         let scale = platform::dpi_scale(mx, my);
         follower.jump(glam::Vec2::new(mx as f32 / scale as f32, -(my as f32) / scale as f32));
@@ -125,6 +136,8 @@ impl App {
             last,
             last_vol: Instant::now(),
             last_vol_level: platform::volume_level(),
+            last_busy: Instant::now() - Duration::from_secs(1),
+            busy: false,
             bubble_until: Instant::now(),
             prev_act: Act::Idle,
             last_save: Instant::now(),
@@ -226,6 +239,7 @@ impl App {
         let studio_fg = studio::is_open() && platform::foreground() == studio::hwnd();
         let mode_hide = self.model.settings.hide_typing;
         let mode_caret = !mode_hide && self.model.settings.follow_caret;
+        platform::TRACK_KEYS.store(mode_hide || mode_caret, Ordering::Relaxed);
         if mouse_moved || lc + rc + oc > 0 || sc != 0 || (!mode_hide && !mode_caret) || studio_fg {
             self.typing = false;
             self.aside = None;
@@ -305,13 +319,17 @@ impl App {
                 if self.yarn_paw_right { f_rc = f_rc.max(1); } else { f_lc = f_lc.max(1); }
             }
         }
+        if self.last_busy.elapsed() > Duration::from_millis(100) {
+            self.last_busy = Instant::now();
+            self.busy = platform::cursor_busy();
+        }
         let sample = MouseSample {
             p,
             left: f_left, right, other,
             left_clicks: f_lc, right_clicks: f_rc, other_clicks: oc,
-            scroll: sc as f64,
+            scroll: platform::scroll_notches(sc),
             volume,
-            busy: platform::cursor_busy(),
+            busy: self.busy,
             small: false,
             park,
             rest,
@@ -398,23 +416,33 @@ fn main() {
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     overlay::set_frame_tick(Some(modal_tick));
 
-    unsafe {
-        loop {
+    let timer = unsafe {
+        CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).ok()
+    };
+    let drain_messages = || -> bool {
+        unsafe {
             let mut msg = MSG::default();
-            let mut quit = false;
-            for _ in 0..64 {
-                if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() { break; }
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_APP_TOGGLE {
-                    APP.with(|cell| { if let Ok(mut g) = cell.try_borrow_mut() && let Some(a) = g.as_mut() { a.toggle(); } });
+                    APP.with(|cell| {
+                        if let Ok(mut g) = cell.try_borrow_mut() && let Some(a) = g.as_mut() {
+                            a.toggle();
+                        }
+                    });
                 }
                 let _ = TranslateMessage(&msg);
                 let _ = DispatchMessageW(&msg);
                 if msg.message == 0x0012 { // WM_QUIT
-                    quit = true;
-                    break;
+                    return true;
                 }
             }
-            if quit {
+            false
+        }
+    };
+
+    unsafe {
+        loop {
+            if drain_messages() {
                 APP.with(|cell| { if let Some(a) = cell.borrow_mut().as_mut() { a.model.save(); } });
                 break;
             }
@@ -426,14 +454,37 @@ fn main() {
                 })
             });
             if !keep { break; }
-            let mut done = 0i64;
-            let _ = QueryPerformanceCounter(&mut done);
-            let spent = if freq > 0 { (done - now) as f64 / freq as f64 } else { 0.0 };
             let target = if slow { 1.0 / 30.0 } else { 1.0 / 60.0 };
-            let wait = (target - spent).max(0.0);
-            if wait > 0.0 {
-                std::thread::sleep(Duration::from_secs_f64(wait));
+            let deadline = now + (target * freq as f64).round() as i64;
+            let mut quit = false;
+            loop {
+                if drain_messages() {
+                    quit = true;
+                    break;
+                }
+                let mut cur = 0i64;
+                let _ = QueryPerformanceCounter(&mut cur);
+                let rem = if freq > 0 { (deadline - cur) as f64 / freq as f64 } else { 0.0 };
+                if rem <= 0.0005 { break; }
+                if let Some(t) = timer {
+                    let due = -((rem * 10_000_000.0).round() as i64).max(1);
+                    if SetWaitableTimer(t, &due, 0, None, None, false).is_ok() {
+                        let handles: [HANDLE; 1] = [t];
+                        let _ = MsgWaitForMultipleObjects(Some(&handles), false, INFINITE, QS_ALLINPUT);
+                    } else {
+                        let _ = MsgWaitForMultipleObjects(None, false, (rem * 1000.0).ceil() as u32, QS_ALLINPUT);
+                    }
+                } else {
+                    let _ = MsgWaitForMultipleObjects(None, false, (rem * 1000.0).ceil() as u32, QS_ALLINPUT);
+                }
             }
+            if quit {
+                APP.with(|cell| { if let Some(a) = cell.borrow_mut().as_mut() { a.model.save(); } });
+                break;
+            }
+        }
+        if let Some(t) = timer {
+            let _ = CloseHandle(t);
         }
     }
     overlay::set_frame_tick(None);
