@@ -409,12 +409,20 @@ impl App {
             let y = (-self.follower.pos.y as f64 * self.scale + ORIGIN_U.y as f64 * z).ceil() as i32 - h;
             let rect = (x, y, w, h);
             let act = self.follower.anim.act;
-            let calm = matches!(act, Act::Sit | Act::Sleep)
-                && !self.follower.anim.meow_active()
-                && rect == self.last_draw_rect
-                && act == self.last_draw_act
-                && !self.model.dirty
-                && self.last_draw.elapsed() < Duration::from_millis(50);
+            let calm_ms = if matches!(act, Act::Sit | Act::Sleep) {
+                Some(50)
+            } else if act == Act::Idle && self.follower.idle > 0.6 {
+                Some(33)
+            } else {
+                None
+            };
+            let calm = calm_ms.is_some_and(|ms| {
+                !self.follower.anim.meow_active()
+                    && rect == self.last_draw_rect
+                    && act == self.last_draw_act
+                    && !self.model.dirty
+                    && self.last_draw.elapsed() < Duration::from_millis(ms)
+            });
             if !calm {
                 let style = self.model.current();
                 if style.animal == model::Animal::Picture {
@@ -519,7 +527,10 @@ fn main() {
             let (keep, now, slow) = APP.with(|cell| {
                 cell.borrow_mut().as_mut().map_or((false, 0, false), |a| {
                     let (k, n) = a.step(false);
-                    let s = !studio::is_open() && (!a.model.settings.enabled || a.follower.anim.act == Act::Sleep);
+                    let s = !studio::is_open()
+                        && (!a.model.settings.enabled
+                            || (matches!(a.follower.anim.act, Act::Sleep | Act::Sit)
+                                && !a.follower.anim.meow_active()));
                     (k, n, s)
                 })
             });

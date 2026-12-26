@@ -628,6 +628,26 @@ pub fn run() -> bool {
         check("picture WIC image decodes with outline halo", wrote && orange_px > 500 && blue_halo > 200, &mut ok);
     }
 
+    // Irregular dual-monitor yarn clamping prevents entering dead-space corner while allowing shared-edge crossing
+    let mons = [(0.0, 0.0, 1920.0, 1080.0), (1920.0, 300.0, 3200.0, 1080.0)];
+    // Ball tries to enter dead zone at x=1950, y=100 (above monitor 2's top=300)
+    let (cx1, cy1, cvx1, _cvy1) = crate::yarn::clamp_to_monitors(1950.0, 100.0, 200.0, 0.0, 20.0, &mons);
+    check("yarn blocked from multi-monitor dead space", cx1 <= 1900.0 && cvx1 <= 0.0 && (20.0..=1060.0).contains(&cy1), &mut ok);
+    // Ball crosses shared edge at x=1950, y=600 (valid on monitor 2)
+    let (cx2, cy2, cvx2, _cvy2) = crate::yarn::clamp_to_monitors(1950.0, 600.0, 200.0, 0.0, 20.0, &mons);
+    check("yarn crosses shared monitor edge", (cx2 - 1950.0).abs() < 1.0 && (cy2 - 600.0).abs() < 1.0 && cvx2 > 0.0, &mut ok);
+    // Ball near exposed top-right of monitor 1 bounces instead of crossing into dead space above monitor 2
+    let (cx3, _cy3, cvx3, _cvy3) = crate::yarn::clamp_to_monitors(1910.0, 100.0, 200.0, 0.0, 20.0, &mons);
+    check("yarn bounces off exposed partial edge", cx3 <= 1900.0 && cvx3 < 0.0, &mut ok);
+    // Ball crossing seam itself from monitor 1 into monitor 2 stays unbounced
+    let (cx4, _cy4, cvx4, _cvy4) = crate::yarn::clamp_to_monitors(1910.0, 600.0, 200.0, 0.0, 20.0, &mons);
+    check("yarn passes smoothly across shared seam", (cx4 - 1910.0).abs() < 1.0 && cvx4 > 0.0, &mut ok);
+    // monitor_rects returns valid display rectangles
+    let live_mons = crate::platform::monitor_rects();
+    check("monitor_rects non-empty valid rects", !live_mons.is_empty() && live_mons.iter().all(|rc| rc.right > rc.left && rc.bottom > rc.top), &mut ok);
+    // Healthy renderer reports no device lost
+    check("renderer healthy check_device_lost false", !fx_renderer.check_device_lost(), &mut ok);
+
     println!("RESULT {}", if ok { "PASS" } else { "FAIL" });
     ok
 }

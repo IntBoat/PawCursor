@@ -4,7 +4,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread::JoinHandle;
 use windows::Win32::{
-    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Media::Audio::{IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender},
     Media::Audio::Endpoints::IAudioEndpointVolume,
     System::Com::{
@@ -23,8 +23,8 @@ use windows::Win32::{
     },
     Graphics::Gdi::{
         BITMAPINFO, BITMAPINFOHEADER, BI_RGB, ClientToScreen, CreateBitmap, CreateDIBSection,
-        DIB_RGB_COLORS, DeleteObject, GetDC, GetMonitorInfoW, HGDIOBJ, MonitorFromPoint,
-        ReleaseDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        DIB_RGB_COLORS, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC,
+        HGDIOBJ, HMONITOR, MonitorFromPoint, ReleaseDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     },
     UI::HiDpi::{
         GetDpiForMonitor, SetProcessDpiAwarenessContext, MDT_EFFECTIVE_DPI,
@@ -563,12 +563,47 @@ pub fn window_rect(hwnd: HWND) -> Option<windows::Win32::Foundation::RECT> {
     }
 }
 
-pub fn work_area(x: i32, y: i32) -> windows::Win32::Foundation::RECT {
+pub fn work_area(x: i32, y: i32) -> RECT {
     unsafe {
         let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetMonitorInfoW(mon, &mut info).as_bool() { info.rcWork } else { windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1920, bottom: 1080 } }
+        if GetMonitorInfoW(mon, &mut info).as_bool() { info.rcWork } else { RECT { left: 0, top: 0, right: 1920, bottom: 1080 } }
     }
+}
+
+unsafe extern "system" fn enum_monitor_cb(
+    _mon: HMONITOR,
+    _hdc: HDC,
+    rc: *mut RECT,
+    lp: LPARAM,
+) -> windows::core::BOOL {
+    if !rc.is_null() && lp.0 != 0 {
+        unsafe {
+            let rects = &mut *(lp.0 as *mut Vec<RECT>);
+            let r = *rc;
+            if r.right > r.left && r.bottom > r.top {
+                rects.push(r);
+            }
+        }
+    }
+    true.into()
+}
+
+/// Enumerates all display monitor rectangles in virtual-screen coordinates, falling back to `work_area(0, 0)`.
+pub fn monitor_rects() -> Vec<RECT> {
+    let mut rects: Vec<RECT> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitor_cb),
+            LPARAM((&mut rects as *mut Vec<RECT>) as isize),
+        );
+    }
+    if rects.is_empty() {
+        rects.push(work_area(0, 0));
+    }
+    rects
 }
 
 pub fn cursor_pos() -> (i32, i32) {

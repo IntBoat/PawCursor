@@ -136,71 +136,109 @@ fn make_dib(hdc: HDC, w: i32, h: i32) -> (HBITMAP, *mut core::ffi::c_void, HGDIO
     }
 }
 
+fn init_d3d(
+    w: u32,
+    h: u32,
+) -> (
+    ID3D11Device,
+    ID3D11DeviceContext,
+    ID3D11Texture2D,
+    ID3D11Texture2D,
+    ID3D11RenderTargetView,
+    ID3D11Buffer,
+    ID3D11Buffer,
+) {
+    unsafe {
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        let mut device = None;
+        let mut ctx = None;
+        let hw = D3D11CreateDevice(
+            None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), flags, None, D3D11_SDK_VERSION,
+            Some(&mut device), None, Some(&mut ctx),
+        );
+        if hw.is_err() {
+            device = None;
+            ctx = None;
+            D3D11CreateDevice(
+                None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), flags, None, D3D11_SDK_VERSION,
+                Some(&mut device), None, Some(&mut ctx),
+            ).expect("D3D11CreateDevice");
+        }
+        let device = device.unwrap();
+        let ctx = ctx.unwrap();
+        let (rtex, tex, rt) = make_targets(&device, w, h);
+
+        let mut bd = D3D11_BUFFER_DESC {
+            ByteWidth: (std::mem::size_of::<Prim>() * PRIM_CAP) as u32,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        let mut prim_cb = None;
+        device.CreateBuffer(&bd, None, Some(&mut prim_cb)).expect("prim_cb");
+        let prim_cb = prim_cb.unwrap();
+        bd.ByteWidth = std::mem::size_of::<Uniforms>() as u32;
+        let mut uni_cb = None;
+        device.CreateBuffer(&bd, None, Some(&mut uni_cb)).expect("uni_cb");
+        let uni_cb = uni_cb.unwrap();
+
+        let (vs_bytes, ps_bytes) = shader_bytecode();
+        let mut vs = None;
+        device.CreateVertexShader(vs_bytes, None, Some(&mut vs)).expect("vs");
+        let vs = vs.unwrap();
+        let mut ps = None;
+        device.CreatePixelShader(ps_bytes, None, Some(&mut ps)).expect("ps");
+        let ps = ps.unwrap();
+
+        let mut bd2 = D3D11_BLEND_DESC::default();
+        bd2.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        let mut blend = None;
+        device.CreateBlendState(&bd2, Some(&mut blend)).expect("blend");
+        let blend = blend.unwrap();
+
+        ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx.VSSetShader(&vs, None);
+        ctx.PSSetShader(&ps, None);
+        ctx.PSSetConstantBuffers(0, Some(&[Some(uni_cb.clone()), Some(prim_cb.clone())]));
+        ctx.OMSetBlendState(&blend, None, 0xffffffff);
+
+        (device, ctx, rtex, tex, rt, prim_cb, uni_cb)
+    }
+}
+
 impl Renderer {
     pub fn new() -> Self {
-        unsafe {
-            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-            let mut device = None;
-            let mut ctx = None;
-            let hw = D3D11CreateDevice(
-                None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), flags, None, D3D11_SDK_VERSION,
-                Some(&mut device), None, Some(&mut ctx),
-            );
-            if hw.is_err() {
-                device = None;
-                ctx = None;
-                D3D11CreateDevice(
-                    None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), flags, None, D3D11_SDK_VERSION,
-                    Some(&mut device), None, Some(&mut ctx),
-                ).expect("D3D11CreateDevice");
-            }
-            let device = device.unwrap();
-            let ctx = ctx.unwrap();
-            let (rtex, tex, rt) = make_targets(&device, 240, 220);
+        let (device, ctx, rtex, tex, rt, prim_cb, uni_cb) = init_d3d(240, 220);
+        let hdc = unsafe { CreateCompatibleDC(None) };
+        let (hbitmap, bits, old_obj) = make_dib(hdc, 240, 220);
+        Self { device, ctx, rt, rtex, tex, prim_cb, uni_cb, hdc, old_obj, hbitmap, bits, rt_w: 240, rt_h: 220, sticker_cache: None }
+    }
 
-            let mut bd = D3D11_BUFFER_DESC {
-                ByteWidth: (std::mem::size_of::<Prim>() * PRIM_CAP) as u32,
-                Usage: D3D11_USAGE_DYNAMIC,
-                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                ..Default::default()
-            };
-            let mut prim_cb = None;
-            device.CreateBuffer(&bd, None, Some(&mut prim_cb)).expect("prim_cb");
-            let prim_cb = prim_cb.unwrap();
-            bd.ByteWidth = std::mem::size_of::<Uniforms>() as u32;
-            let mut uni_cb = None;
-            device.CreateBuffer(&bd, None, Some(&mut uni_cb)).expect("uni_cb");
-            let uni_cb = uni_cb.unwrap();
+    fn recreate_device(&mut self) {
+        let w = self.rt_w.max(1);
+        let h = self.rt_h.max(1);
+        let (device, ctx, rtex, tex, rt, prim_cb, uni_cb) = init_d3d(w, h);
+        self.device = device;
+        self.ctx = ctx;
+        self.rtex = rtex;
+        self.tex = tex;
+        self.rt = rt;
+        self.prim_cb = prim_cb;
+        self.uni_cb = uni_cb;
+    }
 
-            let (vs_bytes, ps_bytes) = shader_bytecode();
-            let mut vs = None;
-            device.CreateVertexShader(vs_bytes, None, Some(&mut vs)).expect("vs");
-            let vs = vs.unwrap();
-            let mut ps = None;
-            device.CreatePixelShader(ps_bytes, None, Some(&mut ps)).expect("ps");
-            let ps = ps.unwrap();
-
-            let mut bd2 = D3D11_BLEND_DESC::default();
-            bd2.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
-            let mut blend = None;
-            device.CreateBlendState(&bd2, Some(&mut blend)).expect("blend");
-            let blend = blend.unwrap();
-
-            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            ctx.VSSetShader(&vs, None);
-            ctx.PSSetShader(&ps, None);
-            ctx.PSSetConstantBuffers(0, Some(&[Some(uni_cb.clone()), Some(prim_cb.clone())]));
-            ctx.OMSetBlendState(&blend, None, 0xffffffff);
-
-            let hdc = CreateCompatibleDC(None);
-            let (hbitmap, bits, old_obj) = make_dib(hdc, 240, 220);
-            Self { device, ctx, rt, rtex, tex, prim_cb, uni_cb, hdc, old_obj, hbitmap, bits, rt_w: 240, rt_h: 220, sticker_cache: None }
+    pub fn check_device_lost(&mut self) -> bool {
+        let lost = unsafe { self.device.GetDeviceRemovedReason().is_err() };
+        if lost {
+            self.recreate_device();
         }
+        lost
     }
 
     fn ensure_size(&mut self, w: u32, h: u32) {
         if w == self.rt_w && h == self.rt_h { return; }
+        let _ = self.check_device_lost();
         let (rtex, tex, rt) = make_targets(&self.device, w, h);
         // Select the new DIB before deleting the old one (GDI refuses to delete a selected bitmap).
         let (hbitmap, bits, prev) = make_dib(self.hdc, w as i32, h as i32);
@@ -232,6 +270,9 @@ impl Renderer {
                     dst.copy_from_slice(&prims[..n]);
                 }
                 self.ctx.Unmap(&self.prim_cb, 0);
+            } else {
+                let _ = self.check_device_lost();
+                return;
             }
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             if self.ctx.Map(&self.uni_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map)).is_ok() {
@@ -239,6 +280,9 @@ impl Renderer {
                     std::ptr::copy_nonoverlapping(&uni as *const Uniforms as *const u8, map.pData as *mut u8, std::mem::size_of::<Uniforms>());
                 }
                 self.ctx.Unmap(&self.uni_cb, 0);
+            } else {
+                let _ = self.check_device_lost();
+                return;
             }
 
             let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
@@ -265,6 +309,8 @@ impl Renderer {
                     }
                 }
                 self.ctx.Unmap(&self.tex, 0);
+            } else {
+                let _ = self.check_device_lost();
             }
         }
     }

@@ -20,12 +20,79 @@ const BALL_SIZE: i32 = 52;
 const BALL_HALF: i32 = BALL_SIZE / 2;
 const BALL_R: f64 = 20.0;
 
+/// Keeps a ball of radius `r` inside the union of `monitors`, padding only exposed outer edges
+/// so irregular multi-monitor dead-space corners bounce while shared edges cross smoothly.
+pub fn clamp_to_monitors(
+    x: f64,
+    y: f64,
+    vx: f64,
+    vy: f64,
+    r: f64,
+    monitors: &[(f64, f64, f64, f64)],
+) -> (f64, f64, f64, f64) {
+    if monitors.is_empty() {
+        return (x, y, vx, vy);
+    }
+    let covers = |px: f64, py: f64| {
+        monitors
+            .iter()
+            .any(|&(l, t, rgt, b)| px >= l && px < rgt && py >= t && py < b)
+    };
+    let mut best = (x, y);
+    let mut best_d2 = f64::INFINITY;
+    for &(l, t, rgt, b) in monitors {
+        let qx = x.clamp(l, (rgt - 1.0).max(l));
+        let qy = y.clamp(t, (b - 1.0).max(t));
+        let mut pl = if covers(l - 1.0, qy) { l } else { l + r };
+        let mut pr = if covers(rgt + 1.0, qy) { rgt } else { rgt - r };
+        let mut pt = if covers(qx, t - 1.0) { t } else { t + r };
+        let mut pb = if covers(qx, b + 1.0) { b } else { b - r };
+        if pl > pr {
+            let mid = (l + rgt) * 0.5;
+            pl = mid;
+            pr = mid;
+        }
+        if pt > pb {
+            let mid = (t + b) * 0.5;
+            pt = mid;
+            pb = mid;
+        }
+        if x >= pl && x <= pr && y >= pt && y <= pb {
+            return (x, y, vx, vy);
+        }
+        let cx = x.clamp(pl, pr);
+        let cy = y.clamp(pt, pb);
+        let d2 = (cx - x) * (cx - x) + (cy - y) * (cy - y);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = (cx, cy);
+        }
+    }
+    let (cx, cy) = best;
+    let nvx = if cx > x {
+        vx.abs() * 0.78
+    } else if cx < x {
+        -vx.abs() * 0.78
+    } else {
+        vx
+    };
+    let nvy = if cy > y {
+        vy.abs() * 0.78
+    } else if cy < y {
+        -vy.abs() * 0.78
+    } else {
+        vy
+    };
+    (cx, cy, nvx, nvy)
+}
+
 pub struct Yarn {
     hwnd: HWND,
     x: f64,
     y: f64,
     vx: f64,
     vy: f64,
+    scale: f64,
     last_xy: (i32, i32),
     grabbed: bool,
     present: bool,
@@ -39,10 +106,23 @@ impl Yarn {
             y: 0.0,
             vx: 0.0,
             vy: 0.0,
+            scale: 1.0,
             last_xy: (i32::MIN, i32::MIN),
             grabbed: false,
             present: false,
         }
+    }
+
+    fn ball_half(&self) -> i32 {
+        ((BALL_HALF as f64 * self.scale).round() as i32).max(8)
+    }
+
+    fn ball_size(&self) -> i32 {
+        self.ball_half() * 2
+    }
+
+    fn ball_r(&self) -> f64 {
+        BALL_R * self.scale
     }
 
     pub fn present(&self) -> bool {
@@ -88,8 +168,14 @@ impl Yarn {
         self.present = true;
         YARN_GONE.store(false, Ordering::Relaxed);
         YARN_CLICKED.store(false, Ordering::Relaxed);
-        if self.hwnd.0.is_null() {
+        let scale = crate::platform::dpi_scale(x0, y0).clamp(0.75, 4.0);
+        let scale_changed = (scale - self.scale).abs() > 0.01;
+        self.scale = scale;
+        let created = self.hwnd.0.is_null();
+        if created {
             self.hwnd = unsafe { create_ball() };
+        }
+        if created || scale_changed {
             self.upload_image();
         }
         self.last_xy = (i32::MIN, i32::MIN);
@@ -119,6 +205,16 @@ impl Yarn {
 
     /// Pure physics tick (also testable headlessly without a window).
     pub fn step_physics(&mut self, dt: f64, cursor: POINT, left: bool, bounds: (f64, f64, f64, f64)) {
+        self.step_physics_with_monitors(dt, cursor, left, &[bounds]);
+    }
+
+    fn step_physics_with_monitors(
+        &mut self,
+        dt: f64,
+        cursor: POINT,
+        left: bool,
+        monitors: &[(f64, f64, f64, f64)],
+    ) {
         if !self.present { return; }
         if self.grabbed {
             if left {
@@ -139,10 +235,11 @@ impl Yarn {
             }
             return;
         }
+        let r = self.ball_r();
         let dx = self.x - cursor.x as f64;
         let dy = self.y - cursor.y as f64;
         let clicked = YARN_CLICKED.swap(false, Ordering::Relaxed);
-        if left && (clicked || dx.hypot(dy) < BALL_R + 10.0) {
+        if left && (clicked || dx.hypot(dy) < r + 10.0) {
             self.grabbed = true;
             self.vx = 0.0;
             self.vy = 0.0;
@@ -157,11 +254,11 @@ impl Yarn {
             self.vx = 0.0;
             self.vy = 0.0;
         }
-        let (l, t, rgt, b) = bounds;
-        if self.x < l + BALL_R { self.x = l + BALL_R; self.vx = self.vx.abs() * 0.78; }
-        if self.x > rgt - BALL_R { self.x = rgt - BALL_R; self.vx = -self.vx.abs() * 0.78; }
-        if self.y < t + BALL_R { self.y = t + BALL_R; self.vy = self.vy.abs() * 0.78; }
-        if self.y > b - BALL_R { self.y = b - BALL_R; self.vy = -self.vy.abs() * 0.78; }
+        let (cx, cy, nvx, nvy) = clamp_to_monitors(self.x, self.y, self.vx, self.vy, r, monitors);
+        self.x = cx;
+        self.y = cy;
+        self.vx = nvx;
+        self.vy = nvy;
     }
 
     pub fn step(&mut self, dt: f64, cursor: POINT, left: bool) {
@@ -172,15 +269,26 @@ impl Yarn {
         if !self.present {
             return;
         }
-        let bounds = unsafe { virtual_bounds() };
-        self.step_physics(dt, cursor, left, bounds);
+        let monitors: Vec<(f64, f64, f64, f64)> = crate::platform::monitor_rects()
+            .into_iter()
+            .map(|rc| (rc.left as f64, rc.top as f64, rc.right as f64, rc.bottom as f64))
+            .collect();
+        self.step_physics_with_monitors(dt, cursor, left, &monitors);
+        let next_scale = crate::platform::dpi_scale(self.x.round() as i32, self.y.round() as i32).clamp(0.75, 4.0);
+        if (next_scale - self.scale).abs() > 0.01 {
+            self.scale = next_scale;
+            self.last_xy = (i32::MIN, i32::MIN);
+            self.upload_image();
+        }
         self.move_window();
     }
 
     fn upload_image(&self) {
         if self.hwnd.0.is_null() { return; }
         unsafe {
-            let n = BALL_SIZE;
+            let n = self.ball_size();
+            let half = self.ball_half();
+            let s = self.scale as f32;
             let hdc = GetDC(None);
             let mem = CreateCompatibleDC(Some(hdc));
             let info = BITMAPINFO {
@@ -201,24 +309,27 @@ impl Yarn {
             if !bits.is_null() {
                 let px = std::slice::from_raw_parts_mut(bits as *mut u8, (n * n * 4) as usize);
                 px.fill(0);
-                let cx = BALL_HALF as f32;
-                let cy = BALL_HALF as f32;
-                let rad = 18.0f32;
+                let cx = half as f32;
+                let cy = half as f32;
+                let rad = 18.0f32 * s;
+                let halo = 2.8f32 * s;
                 for y in 0..n {
                     for x in 0..n {
                         let dx = x as f32 + 0.5 - cx;
                         let dy = y as f32 + 0.5 - cy;
                         let d = dx.hypot(dy);
                         let i = ((y * n + x) * 4) as usize;
-                        if d <= rad + 2.8 {
+                        if d <= rad + halo {
                             let (r, g, b, alpha) = if d <= rad {
                                 // 3D spherical lighting + criss-cross yarn strand texture
                                 let nx = dx / rad;
                                 let ny = dy / rad;
                                 let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
+                                let lx = dx / s;
+                                let ly = dy / s;
                                 let light = (0.58 + 0.42 * (-0.4 * nx - 0.5 * ny + 0.76 * nz)).clamp(0.42, 1.08);
-                                let s1 = ((dx * 0.52 + dy * 0.30 + (ny * 3.0).sin() * 2.2) * 1.15).sin();
-                                let s2 = ((dx * 0.25 - dy * 0.55 + (nx * 2.6).cos() * 2.0) * 1.15).sin();
+                                let s1 = ((lx * 0.52 + ly * 0.30 + (ny * 3.0).sin() * 2.2) * 1.15).sin();
+                                let s2 = ((lx * 0.25 - ly * 0.55 + (nx * 2.6).cos() * 2.0) * 1.15).sin();
                                 let strand = 0.88 + 0.12 * s1.max(s2);
                                 let shade = light * strand;
                                 // Warm coral-gold yarn ball (#F2994A)
@@ -233,7 +344,7 @@ impl Yarn {
                                     1.0f32,
                                 )
                             } else {
-                                let edge = ((rad + 2.8 - d) / 1.4).clamp(0.0, 1.0);
+                                let edge = ((rad + halo - d) / (1.4 * s)).clamp(0.0, 1.0);
                                 (255.0, 255.0, 255.0, edge * 0.94)
                             };
                             let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u16;
@@ -245,7 +356,7 @@ impl Yarn {
                     }
                 }
             }
-            let dst = POINT { x: self.x as i32 - BALL_HALF, y: self.y as i32 - BALL_HALF };
+            let dst = POINT { x: self.x.round() as i32 - half, y: self.y.round() as i32 - half };
             let size = windows::Win32::Foundation::SIZE { cx: n, cy: n };
             let src = POINT { x: 0, y: 0 };
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, BlendFlags: 0 };
@@ -259,7 +370,8 @@ impl Yarn {
 
     fn move_window(&mut self) {
         if self.hwnd.0.is_null() { return; }
-        let xy = (self.x.round() as i32 - BALL_HALF, self.y.round() as i32 - BALL_HALF);
+        let half = self.ball_half();
+        let xy = (self.x.round() as i32 - half, self.y.round() as i32 - half);
         if xy == self.last_xy { return; }
         self.last_xy = xy;
         unsafe {
@@ -273,16 +385,6 @@ impl Drop for Yarn {
         if !self.hwnd.0.is_null() {
             unsafe { let _ = DestroyWindow(self.hwnd); }
         }
-    }
-}
-
-unsafe fn virtual_bounds() -> (f64, f64, f64, f64) {
-    unsafe {
-        let l = GetSystemMetrics(SM_XVIRTUALSCREEN) as f64;
-        let t = GetSystemMetrics(SM_YVIRTUALSCREEN) as f64;
-        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN) as f64;
-        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN) as f64;
-        (l, t, l + w, t + h)
     }
 }
 
