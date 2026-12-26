@@ -697,6 +697,7 @@ pub fn volume_state() -> Option<(f32, bool)> {
         let id = device_id_string(&device)?;
         let need_activate = cache.endpoint.as_ref().is_none_or(|(cached_id, _)| cached_id != &id);
         if need_activate {
+            cache.endpoint = None;
             let vol: IAudioEndpointVolume =
                 unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }.ok()?;
             cache.endpoint = Some((id, vol));

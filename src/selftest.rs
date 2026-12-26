@@ -488,6 +488,54 @@ pub fn run() -> bool {
 
     // Accent hearts (Purr) and stars (Fall) FX render visible non-zero pixels
     let mut fx_renderer = crate::render::Renderer::new();
+
+    // Bunny + Collar must keep the fluffy tail bright white (Part::White = 11) and render the bell gold (Part::Bell = 13)
+    {
+        let mut bunny = crate::model::Style::builtins()[0].clone();
+        bunny.animal = Animal::Bunny;
+        bunny.pattern = Pattern::Solid;
+        bunny.accessory = crate::model::Accessory::Collar;
+        bunny.fur = "556677".into();
+        bunny.fur2 = "445566".into();
+        bunny.inner = "AA7788".into();
+        bunny.eye = "223344".into();
+        bunny.pupil = "111111".into();
+        bunny.outline = "111111".into();
+        bunny.accessory_color = "CC3344".into();
+        bunny.nose = false;
+        let rig_bunny = build_rig(
+            crate::pose::Pose::default(),
+            &bunny,
+            -0.4,
+            crate::pose::EyeMode::Closed,
+            -1.0,
+            0.0,
+            0.0,
+        );
+        let tail_white_prims = rig_bunny.prims.iter().filter(|p| p.info[0] == 11.0).count();
+        let bell_prims = rig_bunny.prims.iter().filter(|p| p.info[0] == 13.0).count();
+        let drew_bunny = fx_renderer.draw(&rig_bunny.prims, &rig_bunny.u, 240, 220, 1.0);
+        let white_tail_px = fx_renderer
+            .pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 200 && p[2] > 210 && p[1] > 210 && p[0] > 210)
+            .count();
+        let gold_bell_px = fx_renderer
+            .pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 200 && p[2] > 190 && p[1] > 140 && p[0] < 100)
+            .count();
+        println!("INFO bunny_collar tail_white_prims={tail_white_prims} bell_prims={bell_prims} white_tail_px={white_tail_px} gold_bell_px={gold_bell_px}");
+        check(
+            "bunny collar keeps white tail and gold bell",
+            drew_bunny && tail_white_prims == 1 && bell_prims == 1 && white_tail_px > 20 && gold_bell_px > 10,
+            &mut ok,
+        );
+    }
     let empty_u = crate::pose::Uniforms::default();
     let head_xy = Vec2::new(120.0, 110.0);
     let count_fx = |px: &[u8]| -> (usize, usize, usize, usize) {

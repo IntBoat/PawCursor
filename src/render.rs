@@ -120,7 +120,7 @@ fn try_make_targets(
     }
 }
 
-fn make_dib(hdc: HDC, w: i32, h: i32) -> (HBITMAP, *mut core::ffi::c_void, HGDIOBJ) {
+fn try_make_dib(hdc: HDC, w: i32, h: i32) -> Option<(HBITMAP, *mut core::ffi::c_void, HGDIOBJ)> {
     unsafe {
         let bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -135,9 +135,13 @@ fn make_dib(hdc: HDC, w: i32, h: i32) -> (HBITMAP, *mut core::ffi::c_void, HGDIO
             ..Default::default()
         };
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let hbitmap = CreateDIBSection(Some(hdc), &bi, DIB_RGB_COLORS, &mut bits, None, 0).expect("CreateDIBSection");
+        let hbitmap = CreateDIBSection(Some(hdc), &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+            return None;
+        }
         let prev = SelectObject(hdc, HGDIOBJ(hbitmap.0));
-        (hbitmap, bits, prev)
+        Some((hbitmap, bits, prev))
     }
 }
 
@@ -216,7 +220,7 @@ impl Renderer {
     pub fn new() -> Self {
         let d3d = try_init_d3d(240, 220).expect("D3D11CreateDevice");
         let hdc = unsafe { CreateCompatibleDC(None) };
-        let (hbitmap, bits, old_obj) = make_dib(hdc, 240, 220);
+        let (hbitmap, bits, old_obj) = try_make_dib(hdc, 240, 220).expect("CreateDIBSection");
         Self {
             device: d3d.device,
             ctx: d3d.ctx,
@@ -259,15 +263,32 @@ impl Renderer {
 
     fn ensure_size(&mut self, w: u32, h: u32) -> bool {
         if w == self.rt_w && h == self.rt_h { return true; }
-        if let Some((rtex, tex, rt)) = try_make_targets(&self.device, w, h) {
+        let new_targets = try_make_targets(&self.device, w, h);
+        let new_d3d = if new_targets.is_none() {
+            let Some(d3d) = try_init_d3d(w.max(1), h.max(1)) else {
+                return false;
+            };
+            Some(d3d)
+        } else {
+            None
+        };
+        // Select the new DIB before deleting the old one (GDI refuses to delete a selected bitmap).
+        let Some((hbitmap, bits, prev)) = try_make_dib(self.hdc, w as i32, h as i32) else {
+            return false;
+        };
+        if let Some((rtex, tex, rt)) = new_targets {
             self.rtex = rtex;
             self.tex = tex;
             self.rt = rt;
-        } else if !self.recreate_device(w, h) {
-            return false;
+        } else if let Some(d3d) = new_d3d {
+            self.device = d3d.device;
+            self.ctx = d3d.ctx;
+            self.rtex = d3d.rtex;
+            self.tex = d3d.tex;
+            self.rt = d3d.rt;
+            self.prim_cb = d3d.prim_cb;
+            self.uni_cb = d3d.uni_cb;
         }
-        // Select the new DIB before deleting the old one (GDI refuses to delete a selected bitmap).
-        let (hbitmap, bits, prev) = make_dib(self.hdc, w as i32, h as i32);
         unsafe {
             if !prev.0.is_null() { let _ = DeleteObject(prev); }
         }
@@ -717,7 +738,10 @@ fn rasterize_emoji_sticker(emoji: &str) -> Vec<u8> {
         if hdc.0.is_null() {
             return out;
         }
-        let (hbitmap, bits, old_bmp) = make_dib(hdc, STICKER_SIZE, STICKER_SIZE);
+        let Some((hbitmap, bits, old_bmp)) = try_make_dib(hdc, STICKER_SIZE, STICKER_SIZE) else {
+            let _ = DeleteDC(hdc);
+            return out;
+        };
         let face = wide_z("Segoe UI Emoji");
         let font = CreateFontW(
             -88,

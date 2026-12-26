@@ -793,6 +793,7 @@ enum Part {
     Acc = 10,
     White = 11,
     Muzzle = 12,
+    Bell = 13,
 }
 
 pub struct RigFrame {
@@ -1053,7 +1054,7 @@ pub fn build_rig(
             }
             let c = n + fw * (r + 2.5) - f;
             if s.accessory == Accessory::Collar {
-                add(c - f * 2.5, 4.0, c - f * 3.0, 4.0, Part::White, 0.0, up_z, 0.0, 1.0);
+                add(c - f * 2.5, 4.0, c - f * 3.0, 4.0, Part::Bell, 0.0, up_z, 0.0, 1.0);
             } else {
                 for y in [1.0_f32, -1.0] {
                     add(c + Vec3::new(0.0, y, 0.0), 1.6, c + Vec3::new(0.0, y * 8.5, 0.0) + f * 0.5, 5.0, Part::Acc, 0.0, up_z, 0.0, 1.0);

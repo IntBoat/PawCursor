@@ -972,10 +972,8 @@ fn refresh_thumb(hwnd: HWND) {
         THUMBS_DIRTY.store(true, Ordering::Relaxed);
     }
     THUMBS.with(|cache| {
-        let mut c = cache.borrow_mut();
-        let before = c.len();
-        c.retain(|t| t.id != style.id || t.key == key);
-        if c.len() != before || !c.iter().any(|t| t.id == style.id) {
+        let c = cache.borrow();
+        if c.iter().find(|t| t.id == style.id).is_none_or(|t| t.key != key) {
             THUMBS_DIRTY.store(true, Ordering::Relaxed);
         }
     });
@@ -1267,7 +1265,7 @@ unsafe fn paint_shelf(hdc: HDC, rc: RECT) {
                         drew_thumb = true;
                     }
                 });
-                if !drew_thumb && style.animal == Animal::Picture && style.image_file.is_none() {
+                if !drew_thumb && style.animal == Animal::Picture {
                     let mut text = wide(if style.emoji.is_empty() { "🐾" } else { &style.emoji });
                     let mut box_rc = RECT { left, top: trc.top + px(4), right: left + side, bottom: trc.top + px(4) + side };
                     let _ = SetBkMode(hdc, TRANSPARENT);

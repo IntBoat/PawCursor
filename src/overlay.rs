@@ -6,7 +6,7 @@ use windows::Win32::{
         AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
         CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
         CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER,
-        DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE, FW_SEMIBOLD,
+        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE, FW_SEMIBOLD,
         GdiFlush, GetDC, HBITMAP, HBRUSH, HDC, HGDIOBJ, OUT_DEFAULT_PRECIS, ReleaseDC,
         SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     },
@@ -348,7 +348,7 @@ impl Overlay {
                 let old_font = if !font.0.is_null() { Some(SelectObject(mem, HGDIOBJ(font.0))) } else { None };
                 let mut wtext = wide(text);
                 let mut calc = RECT::default();
-                let _ = DrawTextW(mem, &mut wtext, &mut calc, DT_CALCRECT | DT_SINGLELINE);
+                let _ = DrawTextW(mem, &mut wtext, &mut calc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
                 let text_w = (calc.right - calc.left).max(0);
                 let w = ((120.0 * scale).round() as i32).max(text_w + (36.0 * scale).round() as i32);
                 let h = scaled_h;
@@ -380,7 +380,7 @@ impl Overlay {
                     let pad_x = (8.0 * scale).round() as i32;
                     let pad_y = (4.0 * scale).round() as i32;
                     let mut rect = RECT { left: pad_x, top: pad_y, right: w - pad_x, bottom: h - pad_y };
-                    let _ = DrawTextW(mem, &mut wtext, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    let _ = DrawTextW(mem, &mut wtext, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                     let _ = GdiFlush();
 
                     // Apply rounded-pill alpha mask & subtle warm border (GDI zeros alpha on text pixels).
