@@ -1,7 +1,9 @@
-use crate::pose::{Act, Prim, Uniforms};
+use crate::model::Style;
+use crate::pose::{Act, ORIGIN_U, Pose, Prim, Uniforms};
 use glam::Vec2;
+use std::os::windows::ffi::OsStrExt;
 use windows::Win32::{
-    Foundation::{COLORREF, HMODULE, HWND, POINT},
+    Foundation::{COLORREF, GENERIC_READ, HMODULE, HWND, POINT, RECT},
     Graphics::Direct3D::{
         D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
     },
@@ -9,12 +11,21 @@ use windows::Win32::{
     Graphics::Direct3D::Fxc::D3DCompile,
     Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
     Graphics::Gdi::*,
+    Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+        WICBitmapInterpolationModeFant, WICConvertBitmapSource, WICDecodeMetadataCacheOnLoad,
+    },
+    System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
     UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow},
 };
-use windows::core::PCSTR;
+use windows::core::{PCSTR, PCWSTR};
 
 const SHADER: &str = include_str!("cat.hlsl");
 const PRIM_CAP: usize = 100;
+const STICKER_SIZE: i32 = 128;
+const STICKER_INNER: i32 = 104;
+const STICKER_BASE_Y: f32 = ORIGIN_U.y + 46.0;
+const STICKER_DRAW_UNITS: f32 = 108.0;
 static SHADER_BC: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
 
 fn shader_bytecode() -> &'static (Vec<u8>, Vec<u8>) {
@@ -27,6 +38,13 @@ fn shader_bytecode() -> &'static (Vec<u8>, Vec<u8>) {
             (vb, pb)
         }
     })
+}
+
+struct StickerCache {
+    key: String,
+    w: i32,
+    h: i32,
+    bgra: Vec<u8>,
 }
 
 pub struct Renderer {
@@ -43,6 +61,7 @@ pub struct Renderer {
     bits: *mut core::ffi::c_void,
     rt_w: u32,
     rt_h: u32,
+    sticker_cache: Option<StickerCache>,
 }
 
 fn compile(src: &str, entry: &str, target: &str) -> ID3DBlob {
@@ -176,7 +195,7 @@ impl Renderer {
 
             let hdc = CreateCompatibleDC(None);
             let (hbitmap, bits, old_obj) = make_dib(hdc, 240, 220);
-            Self { device, ctx, rt, rtex, tex, prim_cb, uni_cb, hdc, old_obj, hbitmap, bits, rt_w: 240, rt_h: 220 }
+            Self { device, ctx, rt, rtex, tex, prim_cb, uni_cb, hdc, old_obj, hbitmap, bits, rt_w: 240, rt_h: 220, sticker_cache: None }
         }
     }
 
@@ -246,6 +265,102 @@ impl Renderer {
                     }
                 }
                 self.ctx.Unmap(&self.tex, 0);
+            }
+        }
+    }
+
+    fn ensure_sticker(&mut self, style: &Style) {
+        let key = format!(
+            "{}\0{}\0{}\0{}",
+            style.image_file.as_deref().unwrap_or(""),
+            style.emoji,
+            style.outline,
+            style.outline_width.to_bits()
+        );
+        if self.sticker_cache.as_ref().is_some_and(|c| c.key == key) {
+            return;
+        }
+        let mut sprite = style
+            .image_file
+            .as_deref()
+            .filter(|p| !p.is_empty() && std::path::Path::new(p).is_file())
+            .and_then(|p| decode_wic_sticker(p, STICKER_INNER))
+            .unwrap_or_else(|| rasterize_emoji_sticker(&style.emoji));
+        apply_sticker_outline(&mut sprite, STICKER_SIZE, STICKER_SIZE, &style.outline, style.outline_width);
+        self.sticker_cache = Some(StickerCache {
+            key,
+            w: STICKER_SIZE,
+            h: STICKER_SIZE,
+            bgra: sprite,
+        });
+    }
+
+    pub fn draw_sticker(&mut self, style: &Style, pose: Pose, heading: f32, w: u32, h: u32, scale: f32) {
+        if w == 0 || h == 0 || scale <= 0.0 {
+            return;
+        }
+        self.ensure_size(w, h);
+        if self.bits.is_null() {
+            return;
+        }
+        self.ensure_sticker(style);
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.bits as *mut u8, (w * h * 4) as usize) };
+        dst.fill(0);
+
+        let bounce = (pose.lift + (pose.head[2] - 58.0) * 0.25).clamp(-14.0, 28.0);
+        let sh_k = (1.0 - bounce * 0.012).clamp(0.6, 1.15);
+        draw_ground_shadow(
+            dst,
+            (w as i32, h as i32),
+            Vec2::new(ORIGIN_U.x * scale, h as f32 - ORIGIN_U.y * scale),
+            34.0 * scale * sh_k,
+            11.0 * scale * sh_k,
+        );
+
+        let Some(cache) = self.sticker_cache.as_ref() else {
+            return;
+        };
+        let draw_size = STICKER_DRAW_UNITS * scale;
+        let sx = (1.0 - pose.squash * 0.5).max(0.4);
+        let sy = (1.0 + pose.squash).max(0.4);
+        let flip = if heading.cos() < 0.0 { -1.0f32 } else { 1.0f32 };
+        let angle = pose.roll_y + pose.roll_x * 0.35 + pose.head_roll * 0.35;
+        let (sa, ca) = angle.sin_cos();
+        let cx = ORIGIN_U.x * scale;
+        let cy = h as f32 - (STICKER_BASE_Y + bounce) * scale;
+        let half_w = draw_size * sx * 0.5;
+        let half_h = draw_size * sy * 0.5;
+        let ext_x = (half_w * ca.abs() + half_h * sa.abs()).ceil() as i32 + 2;
+        let ext_y = (half_w * sa.abs() + half_h * ca.abs()).ceil() as i32 + 2;
+        let x0 = (cx.floor() as i32 - ext_x).max(0);
+        let x1 = (cx.ceil() as i32 + ext_x).min(w as i32 - 1);
+        let y0 = (cy.floor() as i32 - ext_y).max(0);
+        let y1 = (cy.ceil() as i32 + ext_y).min(h as i32 - 1);
+        let sw = cache.w as f32;
+        let sh = cache.h as f32;
+        let inv_w = flip * sw / (draw_size * sx);
+        let inv_h = sh / (draw_size * sy);
+        let half_sw = sw * 0.5 - 0.5;
+        let half_sh = sh * 0.5 - 0.5;
+
+        for py in y0..=y1 {
+            let dy = py as f32 + 0.5 - cy;
+            for px in x0..=x1 {
+                let dx = px as f32 + 0.5 - cx;
+                let rx = dx * ca + dy * sa;
+                let ry = -dx * sa + dy * ca;
+                let u = rx * inv_w + half_sw;
+                let v = ry * inv_h + half_sh;
+                let [sb, sg, sr, s_a] = sample_premul_bilinear(&cache.bgra, cache.w, cache.h, u, v);
+                if s_a == 0 {
+                    continue;
+                }
+                let i = ((py * w as i32 + px) * 4) as usize;
+                let ia = (255 - s_a) as u32;
+                dst[i] = (sb as u32 + (dst[i] as u32 * ia) / 255).min(255) as u8;
+                dst[i + 1] = (sg as u32 + (dst[i + 1] as u32 * ia) / 255).min(255) as u8;
+                dst[i + 2] = (sr as u32 + (dst[i + 2] as u32 * ia) / 255).min(255) as u8;
+                dst[i + 3] = (s_a as u32 + (dst[i + 3] as u32 * ia) / 255).min(255) as u8;
             }
         }
     }
@@ -465,4 +580,245 @@ fn sd_star4(delta: Vec2, rad: f32) -> f32 {
     let dist = (Vec2::new(a, b) - closest).length();
     let side = ap.x * w + ap.y * (rad - w);
     if side > 0.0 { dist } else { -dist }
+}
+
+fn wide_z(s: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn decode_wic_sticker(path: &str, max_inner: i32) -> Option<Vec<u8>> {
+    crate::platform::ensure_com_init();
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let wpath = wide_z(path);
+        let decoder = factory
+            .CreateDecoderFromFilename(
+                PCWSTR(wpath.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            )
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let converted = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame).ok()?;
+        let (mut sw, mut sh) = (0u32, 0u32);
+        converted.GetSize(&mut sw, &mut sh).ok()?;
+        if sw == 0 || sh == 0 {
+            return None;
+        }
+        let fit = max_inner as f32 / sw.max(sh) as f32;
+        let tw = ((sw as f32 * fit).round() as u32).clamp(1, max_inner as u32);
+        let th = ((sh as f32 * fit).round() as u32).clamp(1, max_inner as u32);
+        let scaler = factory.CreateBitmapScaler().ok()?;
+        scaler.Initialize(&converted, tw, th, WICBitmapInterpolationModeFant).ok()?;
+        let stride = tw * 4;
+        let mut src = vec![0u8; (stride * th) as usize];
+        scaler.CopyPixels(std::ptr::null(), stride, &mut src).ok()?;
+
+        let mut out = vec![0u8; (STICKER_SIZE * STICKER_SIZE * 4) as usize];
+        let ox = (STICKER_SIZE - tw as i32) / 2;
+        let oy = (STICKER_SIZE - th as i32) / 2;
+        for y in 0..th as i32 {
+            for x in 0..tw as i32 {
+                let si = ((y * tw as i32 + x) * 4) as usize;
+                let di = (((y + oy) * STICKER_SIZE + (x + ox)) * 4) as usize;
+                let a = src[si + 3];
+                out[di] = src[si].min(a);
+                out[di + 1] = src[si + 1].min(a);
+                out[di + 2] = src[si + 2].min(a);
+                out[di + 3] = a;
+            }
+        }
+        Some(out)
+    }
+}
+
+fn rasterize_emoji_sticker(emoji: &str) -> Vec<u8> {
+    let text = if emoji.trim().is_empty() { "🐾" } else { emoji.trim() };
+    let mut wtext = std::ffi::OsStr::new(text).encode_wide().collect::<Vec<u16>>();
+    let byte_len = (STICKER_SIZE * STICKER_SIZE * 4) as usize;
+    let mut out = vec![0u8; byte_len];
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        if hdc.0.is_null() {
+            return out;
+        }
+        let (hbitmap, bits, old_bmp) = make_dib(hdc, STICKER_SIZE, STICKER_SIZE);
+        let face = wide_z("Segoe UI Emoji");
+        let font = CreateFontW(
+            -88,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            PCWSTR(face.as_ptr()),
+        );
+        let old_font = if !font.0.is_null() { SelectObject(hdc, HGDIOBJ(font.0)) } else { HGDIOBJ::default() };
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, COLORREF(0));
+
+        if !bits.is_null() {
+            let buf = std::slice::from_raw_parts_mut(bits as *mut u8, byte_len);
+            let mut rc = RECT { left: 0, top: 0, right: STICKER_SIZE, bottom: STICKER_SIZE };
+
+            buf.fill(0);
+            let _ = DrawTextW(hdc, &mut wtext, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            let _ = GdiFlush();
+            let black = buf.to_vec();
+
+            for px in buf.as_chunks_mut::<4>().0 {
+                px[0] = 255;
+                px[1] = 255;
+                px[2] = 255;
+                px[3] = 0;
+            }
+            let mut rc = RECT { left: 0, top: 0, right: STICKER_SIZE, bottom: STICKER_SIZE };
+            let _ = DrawTextW(hdc, &mut wtext, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            let _ = GdiFlush();
+
+            for i in (0..byte_len).step_by(4) {
+                let bb = black[i];
+                let bg = black[i + 1];
+                let br = black[i + 2];
+                let wb = buf[i];
+                let wg = buf[i + 1];
+                let wr = buf[i + 2];
+                let diff = ((wb as i32 - bb as i32).max(0)
+                    + (wg as i32 - bg as i32).max(0)
+                    + (wr as i32 - br as i32).max(0)
+                    + 1)
+                    / 3;
+                let a = (255 - diff).clamp(0, 255) as u8;
+                if a == 0 {
+                    continue;
+                }
+                out[i] = bb.min(a);
+                out[i + 1] = bg.min(a);
+                out[i + 2] = br.min(a);
+                out[i + 3] = a;
+            }
+        }
+
+        if !old_font.0.is_null() { let _ = SelectObject(hdc, old_font); }
+        if !font.0.is_null() { let _ = DeleteObject(HGDIOBJ(font.0)); }
+        if !old_bmp.0.is_null() { let _ = SelectObject(hdc, old_bmp); }
+        if !hbitmap.0.is_null() { let _ = DeleteObject(HGDIOBJ(hbitmap.0)); }
+        let _ = DeleteDC(hdc);
+    }
+    out
+}
+
+fn apply_sticker_outline(buf: &mut [u8], w: i32, h: i32, outline_hex: &str, outline_width: f32) {
+    let rad = outline_width.clamp(0.0, 2.0) * 4.0;
+    if rad <= 0.01 || w <= 0 || h <= 0 {
+        return;
+    }
+    let ir = rad.ceil() as i32;
+    let mut offsets = Vec::new();
+    for oy in -ir..=ir {
+        for ox in -ir..=ir {
+            let d = (ox as f32).hypot(oy as f32);
+            let wt = (rad + 0.5 - d).clamp(0.0, 1.0);
+            if wt > 0.0 {
+                offsets.push((ox, oy, wt));
+            }
+        }
+    }
+    let oc = crate::model::hex_to_rgba(outline_hex);
+    let or = oc[0].clamp(0.0, 1.0) * 255.0;
+    let og = oc[1].clamp(0.0, 1.0) * 255.0;
+    let ob = oc[2].clamp(0.0, 1.0) * 255.0;
+    let src = buf.to_vec();
+
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let sa = src[i + 3];
+            if sa == 255 {
+                continue;
+            }
+            let mut halo = 0.0f32;
+            for &(ox, oy, wt) in &offsets {
+                let nx = x + ox;
+                let ny = y + oy;
+                if nx >= 0 && ny >= 0 && nx < w && ny < h {
+                    let na = src[((ny * w + nx) * 4 + 3) as usize] as f32 / 255.0;
+                    halo = halo.max(na * wt);
+                    if halo >= 1.0 {
+                        break;
+                    }
+                }
+            }
+            if halo <= 0.0 {
+                continue;
+            }
+            let inv = 1.0 - sa as f32 / 255.0;
+            buf[i] = (src[i] as f32 + ob * halo * inv).round().clamp(0.0, 255.0) as u8;
+            buf[i + 1] = (src[i + 1] as f32 + og * halo * inv).round().clamp(0.0, 255.0) as u8;
+            buf[i + 2] = (src[i + 2] as f32 + or * halo * inv).round().clamp(0.0, 255.0) as u8;
+            buf[i + 3] = (sa as f32 + 255.0 * halo * inv).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+fn draw_ground_shadow(dst: &mut [u8], (w, h): (i32, i32), center: Vec2, rx: f32, ry: f32) {
+    if rx <= 0.0 || ry <= 0.0 {
+        return;
+    }
+    let x0 = (center.x - rx).floor().max(0.0) as i32;
+    let x1 = (center.x + rx).ceil().min((w - 1) as f32) as i32;
+    let y0 = (center.y - ry).floor().max(0.0) as i32;
+    let y1 = (center.y + ry).ceil().min((h - 1) as f32) as i32;
+    for y in y0..=y1 {
+        let ny = (y as f32 + 0.5 - center.y) / ry;
+        for x in x0..=x1 {
+            let nx = (x as f32 + 0.5 - center.x) / rx;
+            let d2 = nx * nx + ny * ny;
+            if d2 >= 1.0 {
+                continue;
+            }
+            let a = ((1.0 - d2) * 0.24 * 255.0).round() as u8;
+            if a > 0 {
+                let i = ((y * w + x) * 4 + 3) as usize;
+                dst[i] = a;
+            }
+        }
+    }
+}
+
+fn sample_premul_bilinear(src: &[u8], w: i32, h: i32, u: f32, v: f32) -> [u8; 4] {
+    if u < -1.0 || v < -1.0 || u > w as f32 || v > h as f32 {
+        return [0, 0, 0, 0];
+    }
+    let x0 = u.floor() as i32;
+    let y0 = v.floor() as i32;
+    let fx = u - x0 as f32;
+    let fy = v - y0 as f32;
+    let px = |x: i32, y: i32| -> [f32; 4] {
+        if x < 0 || y < 0 || x >= w || y >= h {
+            return [0.0; 4];
+        }
+        let i = ((y * w + x) * 4) as usize;
+        [src[i] as f32, src[i + 1] as f32, src[i + 2] as f32, src[i + 3] as f32]
+    };
+    let c00 = px(x0, y0);
+    let c10 = px(x0 + 1, y0);
+    let c01 = px(x0, y0 + 1);
+    let c11 = px(x0 + 1, y0 + 1);
+    let mut out = [0u8; 4];
+    for ch in 0..4 {
+        let top = c00[ch] + (c10[ch] - c00[ch]) * fx;
+        let bot = c01[ch] + (c11[ch] - c01[ch]) * fx;
+        out[ch] = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+    }
+    out
 }

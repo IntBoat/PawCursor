@@ -234,7 +234,7 @@ thread_local! {
     static BUSY_CURSORS: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
 }
 
-fn ensure_com_init() {
+pub fn ensure_com_init() {
     COM_INIT.with(|slot| {
         let mut guard = slot.borrow_mut();
         if guard.is_none() {

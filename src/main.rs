@@ -417,14 +417,33 @@ impl App {
                 && self.last_draw.elapsed() < Duration::from_millis(50);
             if !calm {
                 let style = self.model.current();
-                let spinner = if act == Act::Loading { frac(self.follower.anim.time * 1.1) } else { -1.0 };
-                let rig = build_rig(
-                    self.follower.anim.pose, style, self.follower.anim.heading + self.follower.anim.spin(),
-                    self.follower.anim.eyes(), spinner, self.follower.anim.time, 0.0,
-                );
-                self.renderer.draw(&rig.prims, &rig.u, w as u32, h as u32, z as f32);
-                self.renderer.draw_taps(act, self.follower.anim.t, self.follower.anim.heading, rig.paw, z as f32);
-                self.renderer.draw_fx(act, self.follower.anim.t, self.follower.anim.time, glam::Vec2::new(rig.u.head_c[0], rig.u.head_c[1]), &style.accent, z as f32);
+                if style.animal == model::Animal::Picture {
+                    self.renderer.draw_sticker(
+                        style,
+                        self.follower.anim.pose,
+                        self.follower.anim.heading + self.follower.anim.spin(),
+                        w as u32,
+                        h as u32,
+                        z as f32,
+                    );
+                    self.renderer.draw_fx(
+                        act,
+                        self.follower.anim.t,
+                        self.follower.anim.time,
+                        glam::Vec2::new(ORIGIN_U.x, ORIGIN_U.y + 52.0),
+                        &style.accent,
+                        z as f32,
+                    );
+                } else {
+                    let spinner = if act == Act::Loading { frac(self.follower.anim.time * 1.1) } else { -1.0 };
+                    let rig = build_rig(
+                        self.follower.anim.pose, style, self.follower.anim.heading + self.follower.anim.spin(),
+                        self.follower.anim.eyes(), spinner, self.follower.anim.time, 0.0,
+                    );
+                    self.renderer.draw(&rig.prims, &rig.u, w as u32, h as u32, z as f32);
+                    self.renderer.draw_taps(act, self.follower.anim.t, self.follower.anim.heading, rig.paw, z as f32);
+                    self.renderer.draw_fx(act, self.follower.anim.t, self.follower.anim.time, glam::Vec2::new(rig.u.head_c[0], rig.u.head_c[1]), &style.accent, z as f32);
+                }
                 self.renderer.present(self.overlay.hwnd, x, y, w, h, self.model.settings.opacity);
                 self.last_draw = Instant::now();
                 self.last_draw_rect = rect;

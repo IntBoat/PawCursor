@@ -1,7 +1,7 @@
 use crate::i18n::{self, Lang};
 use crate::model::{hex_to_colorref, Accessory, Animal, Model, Pattern, Style};
 use crate::overlay::wide;
-use crate::pose::{Act, Animator, CANVAS_H, CANVAS_W, build_rig, frac};
+use crate::pose::{Act, Animator, CANVAS_H, CANVAS_W, ORIGIN_U, build_rig, frac};
 use crate::render::Renderer;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -855,9 +855,11 @@ fn style_key(s: &Style) -> u64 {
         h = fnv(h, part.as_bytes());
         h = fnv(h, &[0xff]);
     }
+    h = fnv(h, s.image_file.as_deref().unwrap_or("").as_bytes());
+    h = fnv(h, &[0xff]);
     let meta = [s.animal.index() as u8, s.pattern as u8, s.accessory as u8, s.nose as u8];
     h = fnv(h, &meta);
-    for v in [s.chub, s.head, s.ears, s.tail, s.fluff, s.eye_size, s.pupil_size] {
+    for v in [s.chub, s.head, s.ears, s.tail, s.fluff, s.eye_size, s.pupil_size, s.outline_width] {
         h = fnv(h, &((v * 100.0).round() as i32).to_le_bytes());
     }
     h.max(1)
@@ -865,7 +867,6 @@ fn style_key(s: &Style) -> u64 {
 
 fn render_thumb_with(renderer: &mut Renderer, style: &Style) -> Option<Dib> {
     let side = px(72).max(48);
-    if style.animal == Animal::Picture { return None; }
     let mut out = vec![0u8; (side * side * 4) as usize];
     let mut anim = Animator::default();
     anim.heading = -2.2;
@@ -874,8 +875,12 @@ fn render_thumb_with(renderer: &mut Renderer, style: &Style) -> Option<Dib> {
     let scale = side as f32 / 168.0;
     let w = (CANVAS_W * scale).ceil() as u32;
     let h = (CANVAS_H * scale).ceil() as u32;
-    let rig = build_rig(anim.pose, style, anim.heading, anim.eyes(), -1.0, 0.0, 0.0);
-    renderer.draw(&rig.prims, &rig.u, w, h, scale);
+    if style.animal == Animal::Picture {
+        renderer.draw_sticker(style, anim.pose, -1.5, w, h, scale);
+    } else {
+        let rig = build_rig(anim.pose, style, anim.heading, anim.eyes(), -1.0, 0.0, 0.0);
+        renderer.draw(&rig.prims, &rig.u, w, h, scale);
+    }
     let src = renderer.pixels();
     let (rw, rh) = renderer.pixel_size();
     let rw = rw.max(0) as usize;
@@ -899,50 +904,55 @@ fn render_thumb_with(renderer: &mut Renderer, style: &Style) -> Option<Dib> {
 
 fn render_badge_with(renderer: &mut Renderer, style: &Style) {
     let side = px(32).max(24);
-    let mut dib = None;
-    if style.animal != Animal::Picture {
-        let mut out = vec![0u8; (side * side * 4) as usize];
-        let mut anim = Animator::default();
-        anim.heading = -1.75;
-        anim.play(Act::Sit, true);
-        anim.snap();
-        let face = if style.animal == Animal::Bunny { 106.0 } else { 78.0 };
-        let scale = side as f32 / face;
-        let w = (CANVAS_W * scale).ceil() as u32;
-        let h = (CANVAS_H * scale).ceil() as u32;
+    let mut out = vec![0u8; (side * side * 4) as usize];
+    let mut anim = Animator::default();
+    anim.heading = -1.75;
+    anim.play(Act::Sit, true);
+    anim.snap();
+    let (face, top_u) = match style.animal {
+        Animal::Picture => (116.0, ORIGIN_U.y + 46.0 + 58.0),
+        Animal::Bunny => (106.0, 92.0 + 106.0),
+        _ => (78.0, 92.0 + 78.0),
+    };
+    let scale = side as f32 / face;
+    let w = (CANVAS_W * scale).ceil() as u32;
+    let h = (CANVAS_H * scale).ceil() as u32;
+    if style.animal == Animal::Picture {
+        renderer.draw_sticker(style, anim.pose, -1.5, w, h, scale);
+    } else {
         let rig = build_rig(anim.pose, style, anim.heading, anim.eyes(), -1.0, 0.0, 0.0);
         renderer.draw(&rig.prims, &rig.u, w, h, scale);
-        unsafe {
-            let hdc = GetDC(None);
-            let mem = CreateCompatibleDC(Some(hdc));
-            let bmp = CreateCompatibleBitmap(hdc, side, side);
-            let old = SelectObject(mem, HGDIOBJ(bmp.0));
-            let rc = RECT { left: 0, top: 0, right: side, bottom: side };
-            fill(mem, rc, COL_BG);
-            pill_bordered(mem, rc, COL_CARD, COL_BORDER, side);
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, BlendFlags: 0 };
-            let sx = ((120.0 - face / 2.0) * scale) as i32;
-            let sy = h as i32 - ((92.0 + face) * scale) as i32;
-            let _ = AlphaBlend(mem, 0, 0, side, side, renderer.hdc(), sx.max(0), sy.max(0), side, side, blend);
-            let mut info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: side,
-                    biHeight: -side,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let _ = windows::Win32::Graphics::Gdi::GetDIBits(mem, bmp, 0, side as u32, Some(out.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
-            SelectObject(mem, old);
-            let _ = DeleteObject(HGDIOBJ(bmp.0));
-            let _ = DeleteDC(mem);
-            let _ = ReleaseDC(None, hdc);
-        }
-        dib = Dib::from_bgra(side, side, &out);
     }
+    unsafe {
+        let hdc = GetDC(None);
+        let mem = CreateCompatibleDC(Some(hdc));
+        let bmp = CreateCompatibleBitmap(hdc, side, side);
+        let old = SelectObject(mem, HGDIOBJ(bmp.0));
+        let rc = RECT { left: 0, top: 0, right: side, bottom: side };
+        fill(mem, rc, COL_BG);
+        pill_bordered(mem, rc, COL_CARD, COL_BORDER, side);
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, BlendFlags: 0 };
+        let sx = ((ORIGIN_U.x - face / 2.0) * scale) as i32;
+        let sy = h as i32 - (top_u * scale) as i32;
+        let _ = AlphaBlend(mem, 0, 0, side, side, renderer.hdc(), sx.max(0), sy.max(0), side, side, blend);
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: side,
+                biHeight: -side,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _ = windows::Win32::Graphics::Gdi::GetDIBits(mem, bmp, 0, side as u32, Some(out.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+        SelectObject(mem, old);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mem);
+        let _ = ReleaseDC(None, hdc);
+    }
+    let dib = Dib::from_bgra(side, side, &out);
     BADGE.with(|b| *b.borrow_mut() = dib);
 }
 
@@ -1217,7 +1227,21 @@ unsafe fn paint_shelf(hdc: HDC, rc: RECT) {
                     pill_cached(hdc, trc, br, pen, px(14));
                 });
                 let left = trc.left + (trc.right - trc.left - side) / 2;
-                if style.animal == Animal::Picture {
+                let mut drew_thumb = false;
+                THUMBS.with(|cache| {
+                    if let Some(thumb) = cache.borrow().iter().find(|t| t.id == style.id)
+                        && let Some(dib) = thumb.dib.as_ref()
+                    {
+                        with_gdi(|g| {
+                            let old = SelectObject(g.blit_dc, HGDIOBJ(dib.bmp.0));
+                            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, BlendFlags: 0 };
+                            let _ = AlphaBlend(hdc, left, trc.top + px(2), side, side, g.blit_dc, 0, 0, dib.w, dib.h, blend);
+                            SelectObject(g.blit_dc, old);
+                        });
+                        drew_thumb = true;
+                    }
+                });
+                if !drew_thumb && style.animal == Animal::Picture && style.image_file.is_none() {
                     let mut text = wide(if style.emoji.is_empty() { "🐾" } else { &style.emoji });
                     let mut box_rc = RECT { left, top: trc.top + px(4), right: left + side, bottom: trc.top + px(4) + side };
                     let _ = SetBkMode(hdc, TRANSPARENT);
@@ -1225,19 +1249,6 @@ unsafe fn paint_shelf(hdc: HDC, rc: RECT) {
                     let old = SelectObject(hdc, HGDIOBJ(FONT_TITLE.with(|f| f.get()).0));
                     let _ = DrawTextW(hdc, &mut text, &mut box_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     SelectObject(hdc, old);
-                } else {
-                    THUMBS.with(|cache| {
-                        if let Some(thumb) = cache.borrow().iter().find(|t| t.id == style.id)
-                            && let Some(dib) = thumb.dib.as_ref()
-                        {
-                            with_gdi(|g| {
-                                let old = SelectObject(g.blit_dc, HGDIOBJ(dib.bmp.0));
-                                let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, BlendFlags: 0 };
-                                let _ = AlphaBlend(hdc, left, trc.top + px(2), side, side, g.blit_dc, 0, 0, dib.w, dib.h, blend);
-                                SelectObject(g.blit_dc, old);
-                            });
-                        }
-                    });
                 }
                 let mut name = wide(&style.name);
                 let mut nr = RECT { left: trc.left + px(2), top: trc.bottom - px(22), right: trc.right - px(2), bottom: trc.bottom - px(2) };
@@ -1647,7 +1658,7 @@ unsafe fn handle_command(hwnd: HWND, wp: WPARAM) {
                 rebuild_shelf(hwnd);
             }
             ID_WORD if code == EN_CHANGE => { let v = text_of(hwnd, ID_WORD); edit(|m| m.edit(|s| s.word = v.chars().take(10).collect())); }
-            ID_EMOJI if code == EN_CHANGE => { let v = text_of(hwnd, ID_EMOJI); edit(|m| m.edit(|s| { s.emoji = v; s.image_file = None; })); SHELF_KEY.with(|k| k.set(0)); rebuild_shelf(hwnd); }
+            ID_EMOJI if code == EN_CHANGE => { let v = text_of(hwnd, ID_EMOJI); edit(|m| m.edit(|s| { s.emoji = v; s.image_file = None; })); SHELF_KEY.with(|k| k.set(0)); rebuild_shelf(hwnd); refresh_thumb(hwnd); }
             ID_ANIMAL if code == CBN_SELCHANGE => {
                 let i = combo(hwnd, ID_ANIMAL).max(0) as usize;
                 if let Some(a) = Animal::ALL.get(i).copied() {
@@ -2028,7 +2039,6 @@ pub fn tick(dt: f32, model: &Model) {
             SHELF_STYLES.with(|slot| {
                 let styles = slot.borrow();
                 for s in styles.iter() {
-                    if s.animal == Animal::Picture { continue; }
                     let key = style_key(s);
                     let missing = THUMBS.with(|cache| !cache.borrow().iter().any(|t| t.id == s.id && t.key == key));
                     if missing {
@@ -2070,11 +2080,17 @@ pub fn tick(dt: f32, model: &Model) {
         let scale = px(436) as f32 / CANVAS_W;
         let w = (CANVAS_W * scale).ceil() as u32;
         let h = (CANVAS_H * scale).ceil() as u32;
-        let spinner = if p.anim.act == Act::Loading { frac(p.anim.time * 1.1) } else { -1.0 };
-        let rig = build_rig(p.anim.pose, style, p.anim.heading + p.anim.spin(), p.anim.eyes(), spinner, p.anim.time, 0.0);
-        p.renderer.draw(&rig.prims, &rig.u, w, h, scale);
-        p.renderer.draw_fx(p.anim.act, p.anim.t, p.anim.time, glam::Vec2::new(rig.u.head_c[0], rig.u.head_c[1]), &style.accent, scale);
-        p.lines = rig.bones;
+        if style.animal == Animal::Picture {
+            p.renderer.draw_sticker(style, p.anim.pose, p.anim.heading + p.anim.spin(), w, h, scale);
+            p.renderer.draw_fx(p.anim.act, p.anim.t, p.anim.time, glam::Vec2::new(ORIGIN_U.x, ORIGIN_U.y + 52.0), &style.accent, scale);
+            p.lines.clear();
+        } else {
+            let spinner = if p.anim.act == Act::Loading { frac(p.anim.time * 1.1) } else { -1.0 };
+            let rig = build_rig(p.anim.pose, style, p.anim.heading + p.anim.spin(), p.anim.eyes(), spinner, p.anim.time, 0.0);
+            p.renderer.draw(&rig.prims, &rig.u, w, h, scale);
+            p.renderer.draw_fx(p.anim.act, p.anim.t, p.anim.time, glam::Vec2::new(rig.u.head_c[0], rig.u.head_c[1]), &style.accent, scale);
+            p.lines = rig.bones;
+        }
         unsafe { let _ = InvalidateRect(Some(p.hwnd), None, false); }
     });
 }

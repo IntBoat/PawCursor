@@ -581,6 +581,53 @@ pub fn run() -> bool {
         &mut ok,
     );
 
+    // Animal::Picture (emoji sticker) renders non-empty premultiplied pixels
+    {
+        let mut r = crate::render::Renderer::new();
+        let ribbit = crate::model::Style::builtins().iter().find(|s| s.animal == Animal::Picture).unwrap();
+        r.draw_sticker(ribbit, crate::pose::Pose::default(), -1.5, 160, 148, 0.7);
+        let non_zero_alpha = r.pixels().as_chunks::<4>().0.iter().filter(|p| p[3] > 20).count();
+        let colored = r.pixels().as_chunks::<4>().0.iter().filter(|p| {
+            let maxc = p[0].max(p[1]).max(p[2]);
+            let minc = p[0].min(p[1]).min(p[2]);
+            p[3] > 200 && maxc.saturating_sub(minc) > 25
+        }).count();
+        let dark = r.pixels().as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[0] < 60 && p[1] < 60 && p[2] < 60).count();
+        let bright = r.pixels().as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[0] > 200 && p[1] > 200 && p[2] > 200).count();
+        println!("INFO sticker_emoji alpha={non_zero_alpha} colored={colored} dark={dark} bright={bright}");
+        check("picture emoji sticker renders pixels", non_zero_alpha > 100, &mut ok);
+
+        // Also check WIC custom image decode + outline halo
+        let tmp_bmp = std::env::temp_dir().join(format!("pawcursor-selftest-{}.bmp", std::process::id()));
+        let mut bmp = Vec::with_capacity(54 + 4 * 4 * 4);
+        let file_size = (54 + 64) as u32;
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&file_size.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&4i32.to_le_bytes());
+        bmp.extend_from_slice(&(-4i32).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&64u32.to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 16]);
+        for _ in 0..16 {
+            bmp.extend_from_slice(&[0x33, 0xCC, 0xFF, 0xFF]); // bright orange-gold BGRA
+        }
+        let wrote = std::fs::write(&tmp_bmp, &bmp).is_ok();
+        let mut custom = ribbit.clone();
+        custom.image_file = Some(tmp_bmp.to_string_lossy().into_owned());
+        custom.outline = "0000FF".into();
+        custom.outline_width = 1.0;
+        r.draw_sticker(&custom, crate::pose::Pose::default(), -1.5, 160, 148, 0.7);
+        let _ = std::fs::remove_file(&tmp_bmp);
+        let orange_px = r.pixels().as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[2] > 220 && p[1] > 160 && p[0] < 90).count();
+        let blue_halo = r.pixels().as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[0] > 220 && p[2] < 40).count();
+        check("picture WIC image decodes with outline halo", wrote && orange_px > 500 && blue_halo > 200, &mut ok);
+    }
+
     println!("RESULT {}", if ok { "PASS" } else { "FAIL" });
     ok
 }
