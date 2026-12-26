@@ -88,7 +88,11 @@ fn compile(src: &str, entry: &str, target: &str) -> ID3DBlob {
     blob.expect("D3DCompile failed")
 }
 
-fn make_targets(device: &ID3D11Device, w: u32, h: u32) -> (ID3D11Texture2D, ID3D11Texture2D, ID3D11RenderTargetView) {
+fn try_make_targets(
+    device: &ID3D11Device,
+    w: u32,
+    h: u32,
+) -> Option<(ID3D11Texture2D, ID3D11Texture2D, ID3D11RenderTargetView)> {
     unsafe {
         let mut td = D3D11_TEXTURE2D_DESC {
             Width: w,
@@ -102,16 +106,17 @@ fn make_targets(device: &ID3D11Device, w: u32, h: u32) -> (ID3D11Texture2D, ID3D
             ..Default::default()
         };
         let mut rtex = None;
-        device.CreateTexture2D(&td, None, Some(&mut rtex)).expect("CreateRTTexture");
-        let rtex = rtex.unwrap();
+        device.CreateTexture2D(&td, None, Some(&mut rtex)).ok()?;
+        let rtex = rtex?;
         let mut rt = None;
-        device.CreateRenderTargetView(&rtex, None, Some(&mut rt)).expect("CreateRTV");
+        device.CreateRenderTargetView(&rtex, None, Some(&mut rt)).ok()?;
+        let rt = rt?;
         td.Usage = D3D11_USAGE_STAGING;
         td.BindFlags = 0;
         td.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
         let mut tex = None;
-        device.CreateTexture2D(&td, None, Some(&mut tex)).expect("CreateTexture2D");
-        (rtex, tex.unwrap(), rt.unwrap())
+        device.CreateTexture2D(&td, None, Some(&mut tex)).ok()?;
+        Some((rtex, tex?, rt))
     }
 }
 
@@ -136,37 +141,32 @@ fn make_dib(hdc: HDC, w: i32, h: i32) -> (HBITMAP, *mut core::ffi::c_void, HGDIO
     }
 }
 
-fn init_d3d(
+struct D3dState {
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    rtex: ID3D11Texture2D,
+    tex: ID3D11Texture2D,
+    rt: ID3D11RenderTargetView,
+    prim_cb: ID3D11Buffer,
+    uni_cb: ID3D11Buffer,
+}
+
+fn try_init_d3d_with(
+    driver: windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE,
     w: u32,
     h: u32,
-) -> (
-    ID3D11Device,
-    ID3D11DeviceContext,
-    ID3D11Texture2D,
-    ID3D11Texture2D,
-    ID3D11RenderTargetView,
-    ID3D11Buffer,
-    ID3D11Buffer,
-) {
+) -> Option<D3dState> {
     unsafe {
         let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         let mut device = None;
         let mut ctx = None;
-        let hw = D3D11CreateDevice(
-            None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), flags, None, D3D11_SDK_VERSION,
+        D3D11CreateDevice(
+            None, driver, HMODULE::default(), flags, None, D3D11_SDK_VERSION,
             Some(&mut device), None, Some(&mut ctx),
-        );
-        if hw.is_err() {
-            device = None;
-            ctx = None;
-            D3D11CreateDevice(
-                None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), flags, None, D3D11_SDK_VERSION,
-                Some(&mut device), None, Some(&mut ctx),
-            ).expect("D3D11CreateDevice");
-        }
-        let device = device.unwrap();
-        let ctx = ctx.unwrap();
-        let (rtex, tex, rt) = make_targets(&device, w, h);
+        ).ok()?;
+        let device = device?;
+        let ctx = ctx?;
+        let (rtex, tex, rt) = try_make_targets(&device, w, h)?;
 
         let mut bd = D3D11_BUFFER_DESC {
             ByteWidth: (std::mem::size_of::<Prim>() * PRIM_CAP) as u32,
@@ -176,26 +176,26 @@ fn init_d3d(
             ..Default::default()
         };
         let mut prim_cb = None;
-        device.CreateBuffer(&bd, None, Some(&mut prim_cb)).expect("prim_cb");
-        let prim_cb = prim_cb.unwrap();
+        device.CreateBuffer(&bd, None, Some(&mut prim_cb)).ok()?;
+        let prim_cb = prim_cb?;
         bd.ByteWidth = std::mem::size_of::<Uniforms>() as u32;
         let mut uni_cb = None;
-        device.CreateBuffer(&bd, None, Some(&mut uni_cb)).expect("uni_cb");
-        let uni_cb = uni_cb.unwrap();
+        device.CreateBuffer(&bd, None, Some(&mut uni_cb)).ok()?;
+        let uni_cb = uni_cb?;
 
         let (vs_bytes, ps_bytes) = shader_bytecode();
         let mut vs = None;
-        device.CreateVertexShader(vs_bytes, None, Some(&mut vs)).expect("vs");
-        let vs = vs.unwrap();
+        device.CreateVertexShader(vs_bytes, None, Some(&mut vs)).ok()?;
+        let vs = vs?;
         let mut ps = None;
-        device.CreatePixelShader(ps_bytes, None, Some(&mut ps)).expect("ps");
-        let ps = ps.unwrap();
+        device.CreatePixelShader(ps_bytes, None, Some(&mut ps)).ok()?;
+        let ps = ps?;
 
         let mut bd2 = D3D11_BLEND_DESC::default();
         bd2.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
         let mut blend = None;
-        device.CreateBlendState(&bd2, Some(&mut blend)).expect("blend");
-        let blend = blend.unwrap();
+        device.CreateBlendState(&bd2, Some(&mut blend)).ok()?;
+        let blend = blend?;
 
         ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx.VSSetShader(&vs, None);
@@ -203,60 +203,83 @@ fn init_d3d(
         ctx.PSSetConstantBuffers(0, Some(&[Some(uni_cb.clone()), Some(prim_cb.clone())]));
         ctx.OMSetBlendState(&blend, None, 0xffffffff);
 
-        (device, ctx, rtex, tex, rt, prim_cb, uni_cb)
+        Some(D3dState { device, ctx, rtex, tex, rt, prim_cb, uni_cb })
     }
+}
+
+fn try_init_d3d(w: u32, h: u32) -> Option<D3dState> {
+    try_init_d3d_with(D3D_DRIVER_TYPE_HARDWARE, w, h)
+        .or_else(|| try_init_d3d_with(D3D_DRIVER_TYPE_WARP, w, h))
 }
 
 impl Renderer {
     pub fn new() -> Self {
-        let (device, ctx, rtex, tex, rt, prim_cb, uni_cb) = init_d3d(240, 220);
+        let d3d = try_init_d3d(240, 220).expect("D3D11CreateDevice");
         let hdc = unsafe { CreateCompatibleDC(None) };
         let (hbitmap, bits, old_obj) = make_dib(hdc, 240, 220);
-        Self { device, ctx, rt, rtex, tex, prim_cb, uni_cb, hdc, old_obj, hbitmap, bits, rt_w: 240, rt_h: 220, sticker_cache: None }
+        Self {
+            device: d3d.device,
+            ctx: d3d.ctx,
+            rt: d3d.rt,
+            rtex: d3d.rtex,
+            tex: d3d.tex,
+            prim_cb: d3d.prim_cb,
+            uni_cb: d3d.uni_cb,
+            hdc,
+            old_obj,
+            hbitmap,
+            bits,
+            rt_w: 240,
+            rt_h: 220,
+            sticker_cache: None,
+        }
     }
 
-    fn recreate_device(&mut self) {
-        let w = self.rt_w.max(1);
-        let h = self.rt_h.max(1);
-        let (device, ctx, rtex, tex, rt, prim_cb, uni_cb) = init_d3d(w, h);
-        self.device = device;
-        self.ctx = ctx;
-        self.rtex = rtex;
-        self.tex = tex;
-        self.rt = rt;
-        self.prim_cb = prim_cb;
-        self.uni_cb = uni_cb;
+    fn recreate_device(&mut self, w: u32, h: u32) -> bool {
+        let Some(d3d) = try_init_d3d(w.max(1), h.max(1)) else {
+            return false;
+        };
+        self.device = d3d.device;
+        self.ctx = d3d.ctx;
+        self.rtex = d3d.rtex;
+        self.tex = d3d.tex;
+        self.rt = d3d.rt;
+        self.prim_cb = d3d.prim_cb;
+        self.uni_cb = d3d.uni_cb;
+        true
     }
 
     pub fn check_device_lost(&mut self) -> bool {
         let lost = unsafe { self.device.GetDeviceRemovedReason().is_err() };
         if lost {
-            self.recreate_device();
+            let _ = self.recreate_device(self.rt_w, self.rt_h);
         }
         lost
     }
 
-    fn ensure_size(&mut self, w: u32, h: u32) {
-        if w == self.rt_w && h == self.rt_h { return; }
-        let _ = self.check_device_lost();
-        let (rtex, tex, rt) = make_targets(&self.device, w, h);
+    fn ensure_size(&mut self, w: u32, h: u32) -> bool {
+        if w == self.rt_w && h == self.rt_h { return true; }
+        if let Some((rtex, tex, rt)) = try_make_targets(&self.device, w, h) {
+            self.rtex = rtex;
+            self.tex = tex;
+            self.rt = rt;
+        } else if !self.recreate_device(w, h) {
+            return false;
+        }
         // Select the new DIB before deleting the old one (GDI refuses to delete a selected bitmap).
         let (hbitmap, bits, prev) = make_dib(self.hdc, w as i32, h as i32);
         unsafe {
             if !prev.0.is_null() { let _ = DeleteObject(prev); }
         }
-        self.rtex = rtex;
-        self.tex = tex;
-        self.rt = rt;
         self.hbitmap = hbitmap;
         self.bits = bits;
         self.rt_w = w;
         self.rt_h = h;
+        true
     }
 
     pub fn draw(&mut self, prims: &[Prim], uni: &Uniforms, w: u32, h: u32, scale: f32) {
-        if w == 0 || h == 0 { return; }
-        self.ensure_size(w, h);
+        if w == 0 || h == 0 || !self.ensure_size(w, h) { return; }
         let n = prims.len().min(PRIM_CAP);
         let mut uni = *uni;
         uni.view[0] = scale;
@@ -342,10 +365,9 @@ impl Renderer {
     }
 
     pub fn draw_sticker(&mut self, style: &Style, pose: Pose, heading: f32, w: u32, h: u32, scale: f32) {
-        if w == 0 || h == 0 || scale <= 0.0 {
+        if w == 0 || h == 0 || scale <= 0.0 || !self.ensure_size(w, h) {
             return;
         }
-        self.ensure_size(w, h);
         if self.bits.is_null() {
             return;
         }
