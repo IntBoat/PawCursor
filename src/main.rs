@@ -340,12 +340,24 @@ impl App {
 
         if let Some(cue) = self.follower.cue {
             sound::play(cue, self.model.current().animal, self.model.settings.sounds, self.model.settings.sound_volume);
-            if cue == Act::Meow || cue == Act::Fall {
+            if cue == Act::Fall {
                 let sx = (self.follower.pos.x as f64 * self.scale) as i32;
                 let sy = (-self.follower.pos.y as f64 * self.scale) as i32;
                 self.overlay.show_bubble(&self.model.current().word, sx - 80, sy - 120);
                 self.bubble_until = Instant::now() + Duration::from_millis(900);
             }
+        }
+        if let Some(loud) = self.follower.meow_cue {
+            sound::play_voice(
+                self.model.current().animal,
+                loud > 0.5,
+                self.model.settings.sounds,
+                self.model.settings.sound_volume,
+            );
+            let sx = (self.follower.pos.x as f64 * self.scale) as i32;
+            let sy = (-self.follower.pos.y as f64 * self.scale) as i32;
+            self.overlay.show_bubble(&self.model.current().word, sx - 80, sy - 120);
+            self.bubble_until = Instant::now() + Duration::from_millis(900);
         }
         if Instant::now() > self.bubble_until { self.overlay.hide_bubble(); }
         if self.follower.anim.act != self.prev_act && self.follower.anim.act == Act::Sleep {

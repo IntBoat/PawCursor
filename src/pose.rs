@@ -8,6 +8,7 @@ pub const CANVAS_H: f32 = 220.0;
 pub const ORIGIN_U: Vec2 = Vec2::new(120.0, 58.0);
 const CAM_S: f32 = 0.42;
 const CAM_C: f32 = 0.9075;
+const MEOW_DUR: f32 = 1.1;
 
 #[inline]
 pub fn clamp01(x: f32) -> f32 {
@@ -17,6 +18,13 @@ pub fn clamp01(x: f32) -> f32 {
 pub fn smooth(x: f32) -> f32 {
     let t = clamp01(x);
     t * t * (3.0 - 2.0 * t)
+}
+#[inline]
+fn bump(x: f32, c: f32, w: f32) -> f32 {
+    (1.0 - ((x - c) / w).powi(2)).max(0.0).powi(2)
+}
+pub fn meow_envelope(u: f32) -> f32 {
+    smooth((u - 0.03) / 0.14) * (1.0 - smooth((u - 0.72) / 0.23)) - 0.16 * bump(u, 0.03, 0.05)
 }
 #[inline]
 pub fn frac(x: f32) -> f32 {
@@ -82,7 +90,7 @@ impl Act {
             Act::Purr => Some(2.6),
             Act::Wake => Some(2.8),
             Act::Stretch => Some(2.8),
-            Act::Meow => Some(1.1),
+            Act::Meow => Some(MEOW_DUR),
             _ => None,
         }
     }
@@ -196,7 +204,11 @@ pub struct Animator {
     pub held: bool,
     pub roll_angle: f32,
     pub roll_speed: f32,
-    pub loudness: f32,
+    meow_active: bool,
+    meow_t: f32,
+    meow_clock: f32,
+    meow_loud: f32,
+    meow_to: f32,
     motion: Pose,
     blink_at: f32,
     twitch_at: f32,
@@ -215,7 +227,11 @@ impl Default for Animator {
             held: false,
             roll_angle: 0.0,
             roll_speed: 5.0,
-            loudness: 0.7,
+            meow_active: false,
+            meow_t: 0.0,
+            meow_clock: 0.0,
+            meow_loud: 0.0,
+            meow_to: 0.0,
             motion: Pose::zeroed(),
             blink_at: 2.0,
             twitch_at: 3.0,
@@ -228,12 +244,63 @@ impl Animator {
         self.act.duration().is_some_and(|d| self.t >= d)
     }
 
+    pub fn trigger_meow(&mut self, loud: f32) {
+        if self.act == Act::Fall {
+            return;
+        }
+        let loud = clamp01(loud);
+        if !self.meow_active {
+            self.meow_active = true;
+            self.meow_t = 0.0;
+            self.meow_clock = 0.0;
+            self.meow_loud = loud;
+            self.meow_to = loud;
+        } else {
+            self.meow_to = loud;
+            if self.meow_t > 0.72 {
+                let cur = meow_envelope(self.meow_t);
+                let (mut lo, mut hi) = (0.05_f32, 0.17_f32);
+                for _ in 0..12 {
+                    let mid = 0.5 * (lo + hi);
+                    if meow_envelope(mid) < cur {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                self.meow_t = lo;
+            } else if self.meow_t > 0.17 {
+                self.meow_t = 0.17;
+            }
+        }
+    }
+
+    pub fn meow_active(&self) -> bool {
+        self.meow_active
+    }
+
+    pub fn meow_loud(&self) -> f32 {
+        self.meow_loud
+    }
+
+    pub fn meow_level(&self) -> f32 {
+        if self.meow_active {
+            clamp01(meow_envelope(self.meow_t))
+        } else {
+            0.0
+        }
+    }
+
     pub fn play(&mut self, a: Act, restart: bool) {
         if a == self.act && !restart {
             return;
         }
         if a == Act::BothPaws {
             self.motion.squash += 2.4;
+        }
+        if a == Act::Fall {
+            self.meow_active = false;
+            self.meow_t = 0.0;
         }
         self.act = a;
         self.t = 0.0;
@@ -264,6 +331,15 @@ impl Animator {
             self.t = d;
         }
         self.phase = frac(self.phase + self.gait * dt);
+        if self.meow_active {
+            self.meow_t += dt / MEOW_DUR;
+            self.meow_clock += dt;
+            self.meow_loud += (self.meow_to - self.meow_loud) * (1.0 - (-dt / 0.05).exp());
+            if self.meow_t >= 1.0 || self.act == Act::Fall {
+                self.meow_active = false;
+                self.meow_t = 0.0;
+            }
+        }
         if self.act == Act::Roll {
             self.roll_angle += self.roll_speed * dt;
         }
@@ -302,6 +378,12 @@ impl Animator {
     }
 
     pub fn eyes(&self) -> EyeMode {
+        if self.act == Act::Fall {
+            return EyeMode::Dizzy;
+        }
+        if self.meow_active && self.meow_level() > 0.3 {
+            return EyeMode::Happy;
+        }
         match self.act {
             Act::Sleep => {
                 if self.t > 0.8 {
@@ -503,11 +585,8 @@ impl Animator {
                 }
             }
             Act::Meow => {
-                let k = smooth(self.t / 0.12) * (1.0 - smooth((self.t - 0.8) / 0.25));
-                p.head_pitch = 0.24 + 0.3 * k;
-                p.head[2] += 3.0 * k;
-                p.mouth = k;
-                p.ear_back = 0.35 * k;
+                let v = meow_envelope((self.t / MEOW_DUR).clamp(0.0, 1.0));
+                Self::apply_meow(&mut p, v, 1.0, self.t);
             }
             Act::Purr => {
                 p.head[1] = (self.time * 40.0).sin() * 0.5;
@@ -524,6 +603,11 @@ impl Animator {
                 }
             }
             _ => {}
+        }
+
+        if self.meow_active && self.act != Act::Meow && self.act != Act::Fall {
+            let v = meow_envelope(self.meow_t.clamp(0.0, 1.0));
+            Self::apply_meow(&mut p, v, self.meow_loud, self.meow_clock);
         }
 
         let look = wrap_angle(-PI / 2.0 - self.heading);
@@ -546,6 +630,17 @@ impl Animator {
             }
         }
         p
+    }
+
+    fn apply_meow(p: &mut Pose, v: f32, loud: f32, clock: f32) {
+        let amp = v * (0.6 + 0.4 * loud);
+        let m = clamp01(v);
+        let vib = v.max(0.0) * loud;
+        p.head_pitch += 0.33 * amp;
+        p.head[2] += 4.5 * amp;
+        p.ear_back += 0.35 * amp;
+        p.mouth = p.mouth.max(m * (0.62 + 0.38 * loud) * (1.0 + 0.07 * (clock * 41.0).sin()));
+        p.head[1] += 0.5 * vib * (clock * 67.0).sin();
     }
 
     fn walk(&self, p: &mut Pose) {

@@ -29,6 +29,7 @@ pub struct Follower {
     pub idle: f64,
     pub gap: f64,
     pub cue: Option<Act>,
+    pub meow_cue: Option<f32>,
     pub run_speed: f64,
     last: Option<Vec2>,
     trail: Option<Vec2>,
@@ -55,6 +56,7 @@ impl Default for Follower {
             idle: 0.0,
             gap: 0.0,
             cue: None,
+            meow_cue: None,
             last: None,
             trail: None,
             wanted: -2.3,
@@ -83,6 +85,7 @@ impl Follower {
         self.clock += dt;
         self.cooldown -= dt;
         self.cue = None;
+        self.meow_cue = None;
         let from = self.last.unwrap_or(m.p);
         self.last = Some(m.p);
         let dx = (m.p.x - from.x) as f64;
@@ -100,7 +103,7 @@ impl Follower {
         let target_shrink = if m.small { 0.62 } else { 1.0 };
         self.shrink += (target_shrink - self.shrink) * (1.0 - (-12.0 * dt).exp());
         let k = self.size * self.shrink;
-        let act = self.anim.act;
+        let mut act = self.anim.act;
 
         if dx != 0.0 {
             if dx * self.dir_x < 0.0 {
@@ -215,6 +218,20 @@ impl Follower {
         let arrived = err <= 9.0 * k;
         let moving = !arrived;
 
+        if let Some(loud) = m.volume
+            && act != Act::Fall
+            && shake != Some(Act::Fall)
+        {
+            let loud = loud.clamp(0.0, 1.0);
+            self.idle = 0.0;
+            if matches!(act, Act::Sleep | Act::Wake) {
+                self.anim.play(Act::Idle, false);
+                act = Act::Idle;
+            }
+            self.anim.trigger_meow(loud);
+            self.meow_cue = Some(loud);
+        }
+
         if let Some(s) = shake {
             if s == Act::Fall {
                 self.anim.heading = if self.anim.heading.cos() <= 0.0 { -2.75 } else { -0.4 };
@@ -239,14 +256,6 @@ impl Follower {
             if matches!(act, Act::LeftPaw | Act::RightPaw) && self.anim.t < 0.28 {
             } else {
                 self.anim.play(Act::Drag, false);
-            }
-        } else if let Some(v) = m.volume.filter(|v| *v > 0.6) {
-            self.anim.loudness = v;
-            let again = act == Act::Meow;
-            self.anim.play(Act::Meow, true);
-            self.cue = Some(Act::Meow);
-            if again {
-                self.anim.step(0.13);
             }
         } else if act.duration().is_some()
             && !self.anim.finished()

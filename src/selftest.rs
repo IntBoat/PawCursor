@@ -163,13 +163,59 @@ pub fn run() -> bool {
     for _ in 0..(41 * 60) { g.step(1.0 / 60.0, sample(Vec2::new(400.0, 400.0))); }
     check("idle 41s -> Sleep", g.anim.act == Act::Sleep, &mut ok);
 
-    let mut v = Follower::default(); v.jump(Vec2::new(400.0, 400.0));
-    let mut quiet = sample(Vec2::new(400.0, 400.0)); quiet.volume = Some(0.3);
-    v.step(1.0 / 60.0, quiet);
-    check("quiet volume no meow", v.anim.act != Act::Meow, &mut ok);
-    let mut loud = sample(Vec2::new(400.0, 400.0)); loud.volume = Some(0.9);
-    v.step(1.0 / 60.0, loud);
-    check("loud volume meow", v.anim.act == Act::Meow, &mut ok);
+    // Directional volume meow: both soft (0.0) and loud (1.0) trigger layered meow without stopping walk
+    let mut v = Follower::default();
+    v.jump(Vec2::new(400.0, 400.0));
+    let mut soft = sample(Vec2::new(400.0, 400.0));
+    soft.volume = Some(0.0);
+    v.step(1.0 / 60.0, soft);
+    check("soft volume triggers meow overlay", v.anim.meow_active() && v.meow_cue == Some(0.0) && v.anim.meow_loud() < 0.2, &mut ok);
+
+    let mut walk_meow = Follower::default();
+    walk_meow.jump(Vec2::new(400.0, 400.0));
+    for i in 1..=15 {
+        let mut s = sample(Vec2::new(400.0 + i as f32 * 6.0, 400.0));
+        if i == 10 { s.volume = Some(1.0); }
+        walk_meow.step(1.0 / 60.0, s);
+    }
+    check("meow overlays walk without freezing", walk_meow.anim.act == Act::Walk && walk_meow.anim.meow_active() && walk_meow.anim.meow_loud() > 0.8, &mut ok);
+
+    // Continuous volume repeat sustains meow near peak instead of restarting from 0
+    for _ in 0..35 { walk_meow.step(1.0 / 60.0, sample(Vec2::new(490.0, 400.0))); }
+    let mut hold_vol = sample(Vec2::new(490.0, 400.0));
+    hold_vol.volume = Some(1.0);
+    walk_meow.step(1.0 / 60.0, hold_vol);
+    check("volume repeat sustains meow peak", walk_meow.anim.meow_active() && walk_meow.anim.meow_level() > 0.7, &mut ok);
+
+    // Decay-phase repeat jumps smoothly onto matching rising-edge envelope, and Happy eyes show above 0.3
+    let mut decay = Animator::default();
+    decay.trigger_meow(1.0);
+    for _ in 0..55 { decay.step(1.0 / 60.0); } // ~0.917s -> u ~= 0.833 (> 0.72)
+    let before_lvl = decay.meow_level();
+    decay.trigger_meow(1.0);
+    let after_lvl = decay.meow_level();
+    check(
+        "meow envelope matches web curve & decay repeat",
+        crate::pose::meow_envelope(0.03) < -0.15
+            && (crate::pose::meow_envelope(0.17) - 1.0).abs() < 1e-4
+            && crate::pose::meow_envelope(0.95).abs() < 1e-4
+            && (after_lvl - before_lvl).abs() < 0.08
+            && decay.eyes() == crate::pose::EyeMode::Happy,
+        &mut ok,
+    );
+
+    // Fall ignores volume meow; Sleep wakes on volume meow
+    let mut fall_v = Follower::default();
+    fall_v.anim.play(Act::Fall, true);
+    let mut loud_s = sample(Vec2::new(400.0, 400.0));
+    loud_s.volume = Some(1.0);
+    fall_v.step(1.0 / 60.0, loud_s);
+    check("fall ignores volume meow", !fall_v.anim.meow_active(), &mut ok);
+
+    let mut sleep_v = Follower::default();
+    sleep_v.anim.play(Act::Sleep, true);
+    sleep_v.step(1.0 / 60.0, loud_s);
+    check("sleep wakes on volume meow", sleep_v.anim.act != Act::Sleep && sleep_v.anim.meow_active(), &mut ok);
 
     let mut rev = Follower::default();
     rev.jump(Vec2::new(400.0, 400.0));
@@ -251,13 +297,31 @@ pub fn run() -> bool {
         crate::sound::Cue::Purr,
         crate::sound::Cue::Fall,
     ];
-    for a in Animal::ALL { cues.push(crate::sound::Cue::Voice(a)); }
+    for a in Animal::ALL {
+        cues.push(crate::sound::Cue::Voice(a, true));
+        cues.push(crate::sound::Cue::Voice(a, false));
+    }
     let all_wav_ok = cues.iter().all(|&c| {
         let w = crate::sound::synthesize(c, 0.5);
         w.len() > 44 && &w[0..4] == b"RIFF" && &w[8..12] == b"WAVE" && w[44..].iter().any(|&b| b != 0)
     });
     let muted = crate::sound::synthesize(crate::sound::Cue::Tap, 0.0);
-    check("synth wav valid & scales volume", all_wav_ok && muted[44..].iter().all(|&b| b == 0), &mut ok);
+    let peak = |w: &[u8]| -> i32 {
+        w[44..].as_chunks::<2>().0.iter().map(|&b| i16::from_le_bytes(b).unsigned_abs() as i32).max().unwrap_or(0)
+    };
+    let voice_levels_ok = Animal::ALL.iter().all(|&a| {
+        let loud = crate::sound::synthesize(crate::sound::Cue::Voice(a, true), 0.7);
+        let soft = crate::sound::synthesize(crate::sound::Cue::Voice(a, false), 0.7);
+        peak(&soft) < peak(&loud)
+    });
+    check(
+        "synth wav valid & scales volume",
+        all_wav_ok
+            && muted[44..].iter().all(|&b| b == 0)
+            && voice_levels_ok
+            && crate::sound::Cue::from_act(Act::Meow, Animal::Cat) == Some(crate::sound::Cue::Voice(Animal::Cat, true)),
+        &mut ok,
+    );
 
     let mut slow = Follower::default();
     slow.jump(Vec2::new(400.0, 400.0));
@@ -303,7 +367,11 @@ pub fn run() -> bool {
         "sound cooldown throttles rapid roll",
         !crate::sound::should_play(Some((crate::sound::Cue::Roll, t0)), crate::sound::Cue::Roll, t0 + std::time::Duration::from_millis(200))
             && crate::sound::should_play(Some((crate::sound::Cue::Roll, t0)), crate::sound::Cue::Roll, t0 + std::time::Duration::from_millis(500))
-            && crate::sound::should_play(Some((crate::sound::Cue::Roll, t0)), crate::sound::Cue::Tap, t0 + std::time::Duration::from_millis(10)),
+            && crate::sound::should_play(Some((crate::sound::Cue::Roll, t0)), crate::sound::Cue::Tap, t0 + std::time::Duration::from_millis(10))
+            && !crate::sound::should_play(Some((crate::sound::Cue::Voice(Animal::Cat, true), t0)), crate::sound::Cue::Voice(Animal::Cat, true), t0 + std::time::Duration::from_millis(400))
+            && crate::sound::should_play(Some((crate::sound::Cue::Voice(Animal::Cat, true), t0)), crate::sound::Cue::Voice(Animal::Cat, true), t0 + std::time::Duration::from_millis(560))
+            && !crate::sound::should_play(Some((crate::sound::Cue::Voice(Animal::Cat, false), t0)), crate::sound::Cue::Voice(Animal::Cat, false), t0 + std::time::Duration::from_millis(250))
+            && crate::sound::should_play(Some((crate::sound::Cue::Voice(Animal::Cat, false), t0)), crate::sound::Cue::Voice(Animal::Cat, false), t0 + std::time::Duration::from_millis(330)),
         &mut ok,
     );
     let mut scroller = Follower::default();
