@@ -278,8 +278,10 @@ impl Renderer {
         true
     }
 
-    pub fn draw(&mut self, prims: &[Prim], uni: &Uniforms, w: u32, h: u32, scale: f32) {
-        if w == 0 || h == 0 || !self.ensure_size(w, h) { return; }
+    pub fn draw(&mut self, prims: &[Prim], uni: &Uniforms, w: u32, h: u32, scale: f32) -> bool {
+        if w == 0 || h == 0 || !self.ensure_size(w, h) || self.bits.is_null() {
+            return false;
+        }
         let n = prims.len().min(PRIM_CAP);
         let mut uni = *uni;
         uni.view[0] = scale;
@@ -295,7 +297,7 @@ impl Renderer {
                 self.ctx.Unmap(&self.prim_cb, 0);
             } else {
                 let _ = self.check_device_lost();
-                return;
+                return false;
             }
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             if self.ctx.Map(&self.uni_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map)).is_ok() {
@@ -305,7 +307,7 @@ impl Renderer {
                 self.ctx.Unmap(&self.uni_cb, 0);
             } else {
                 let _ = self.check_device_lost();
-                return;
+                return false;
             }
 
             let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
@@ -334,8 +336,10 @@ impl Renderer {
                 self.ctx.Unmap(&self.tex, 0);
             } else {
                 let _ = self.check_device_lost();
+                return false;
             }
         }
+        true
     }
 
     fn ensure_sticker(&mut self, style: &Style) {
@@ -364,12 +368,12 @@ impl Renderer {
         });
     }
 
-    pub fn draw_sticker(&mut self, style: &Style, pose: Pose, heading: f32, w: u32, h: u32, scale: f32) {
+    pub fn draw_sticker(&mut self, style: &Style, pose: Pose, heading: f32, w: u32, h: u32, scale: f32) -> bool {
         if w == 0 || h == 0 || scale <= 0.0 || !self.ensure_size(w, h) {
-            return;
+            return false;
         }
         if self.bits.is_null() {
-            return;
+            return false;
         }
         self.ensure_sticker(style);
         let dst = unsafe { std::slice::from_raw_parts_mut(self.bits as *mut u8, (w * h * 4) as usize) };
@@ -386,7 +390,7 @@ impl Renderer {
         );
 
         let Some(cache) = self.sticker_cache.as_ref() else {
-            return;
+            return false;
         };
         let draw_size = STICKER_DRAW_UNITS * scale;
         let sx = (1.0 - pose.squash * 0.5).max(0.4);
@@ -431,6 +435,7 @@ impl Renderer {
                 dst[i + 3] = (s_a as u32 + (dst[i + 3] as u32 * ia) / 255).min(255) as u8;
             }
         }
+        true
     }
 
     pub fn draw_taps(&mut self, act: Act, t: f32, heading: f32, paw: Vec2, scale: f32) {

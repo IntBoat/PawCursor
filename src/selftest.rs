@@ -505,17 +505,19 @@ pub fn run() -> bool {
         }
         (lit, red_dom, blue_dom, white_rim)
     };
-    fx_renderer.draw(&[], &empty_u, 240, 220, 1.0);
+    let d1 = fx_renderer.draw(&[], &empty_u, 240, 220, 1.0);
     fx_renderer.draw_fx(Act::Idle, 1.0, 1.0, head_xy, "FF3366", 1.0);
     let (idle_lit, _, _, _) = count_fx(fx_renderer.pixels());
     fx_renderer.draw_fx(Act::Purr, 1.0, 1.0, head_xy, "FF3366", 1.0);
     let (purr_lit, purr_red, _, purr_white) = count_fx(fx_renderer.pixels());
-    fx_renderer.draw(&[], &empty_u, 240, 220, 1.0);
+    let d2 = fx_renderer.draw(&[], &empty_u, 240, 220, 1.0);
     fx_renderer.draw_fx(Act::Fall, 1.2, 1.2, head_xy, "33CCFF", 1.0);
     let (fall_lit, _, fall_blue, fall_white) = count_fx(fx_renderer.pixels());
+    let zero_draw = fx_renderer.draw(&[], &empty_u, 0, 0, 1.0);
     check(
         "draw_fx renders purr hearts and fall stars",
-        idle_lit == 0
+        d1 && d2 && !zero_draw
+            && idle_lit == 0
             && purr_lit > 40
             && purr_red > 15
             && purr_white > 10
@@ -585,7 +587,8 @@ pub fn run() -> bool {
     {
         let mut r = crate::render::Renderer::new();
         let ribbit = crate::model::Style::builtins().iter().find(|s| s.animal == Animal::Picture).unwrap();
-        r.draw_sticker(ribbit, crate::pose::Pose::default(), -1.5, 160, 148, 0.7);
+        let sd1 = r.draw_sticker(ribbit, crate::pose::Pose::default(), -1.5, 160, 148, 0.7);
+        let zero_sticker = r.draw_sticker(ribbit, crate::pose::Pose::default(), -1.5, 0, 0, 0.7);
         let non_zero_alpha = r.pixels().as_chunks::<4>().0.iter().filter(|p| p[3] > 20).count();
         let colored = r.pixels().as_chunks::<4>().0.iter().filter(|p| {
             let maxc = p[0].max(p[1]).max(p[2]);
@@ -595,7 +598,7 @@ pub fn run() -> bool {
         let dark = r.pixels().as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[0] < 60 && p[1] < 60 && p[2] < 60).count();
         let bright = r.pixels().as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[0] > 200 && p[1] > 200 && p[2] > 200).count();
         println!("INFO sticker_emoji alpha={non_zero_alpha} colored={colored} dark={dark} bright={bright}");
-        check("picture emoji sticker renders pixels", non_zero_alpha > 100, &mut ok);
+        check("picture emoji sticker renders pixels", sd1 && !zero_sticker && non_zero_alpha > 100, &mut ok);
 
         // Also check WIC custom image decode + outline halo
         let tmp_bmp = std::env::temp_dir().join(format!("pawcursor-selftest-{}.bmp", std::process::id()));
@@ -621,11 +624,11 @@ pub fn run() -> bool {
         custom.image_file = Some(tmp_bmp.to_string_lossy().into_owned());
         custom.outline = "0000FF".into();
         custom.outline_width = 1.0;
-        r.draw_sticker(&custom, crate::pose::Pose::default(), -1.5, 160, 148, 0.7);
+        let sd2 = r.draw_sticker(&custom, crate::pose::Pose::default(), -1.5, 160, 148, 0.7);
         let _ = std::fs::remove_file(&tmp_bmp);
         let orange_px = r.pixels().as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[2] > 220 && p[1] > 160 && p[0] < 90).count();
         let blue_halo = r.pixels().as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[0] > 220 && p[2] < 40).count();
-        check("picture WIC image decodes with outline halo", wrote && orange_px > 500 && blue_halo > 200, &mut ok);
+        check("picture WIC image decodes with outline halo", wrote && sd2 && orange_px > 500 && blue_halo > 200, &mut ok);
     }
 
     // Irregular dual-monitor yarn clamping prevents entering dead-space corner while allowing shared-edge crossing
@@ -642,6 +645,16 @@ pub fn run() -> bool {
     // Ball crossing seam itself from monitor 1 into monitor 2 stays unbounced
     let (cx4, _cy4, cvx4, _cvy4) = crate::yarn::clamp_to_monitors(1910.0, 600.0, 200.0, 0.0, 20.0, &mons);
     check("yarn passes smoothly across shared seam", (cx4 - 1910.0).abs() < 1.0 && cvx4 > 0.0, &mut ok);
+    // L-corner seam: ball center is beside M2 (y=305) but radius span [285, 325] overhangs exposed corner
+    let (cx5, cy5, cvx5, _cvy5) = crate::yarn::clamp_to_monitors(1915.0, 305.0, 200.0, 0.0, 20.0, &mons);
+    check("yarn blocked at L-corner seam overhang", cx5 <= 1900.0 && (cy5 - 305.0).abs() < 1e-6 && cvx5 < 0.0, &mut ok);
+    // Just below corner: full span [310, 350] is covered by M2 so ball crosses freely
+    let (cx6, cy6, cvx6, _cvy6) = crate::yarn::clamp_to_monitors(1915.0, 330.0, 200.0, 0.0, 20.0, &mons);
+    check("yarn clears L-corner seam when full span covered", (cx6 - 1915.0).abs() < 1.0 && (cy6 - 330.0).abs() < 1e-6 && cvx6 > 0.0, &mut ok);
+    // Side-by-side monitors: rolling along/past shared bottom bezel bounces vertically without hitting an invisible seam wall
+    let side_mons = [(0.0, 0.0, 1920.0, 1080.0), (1920.0, 0.0, 3200.0, 1080.0)];
+    let (cx7, cy7, cvx7, cvy7) = crate::yarn::clamp_to_monitors(1915.0, 1065.0, 200.0, 100.0, 20.0, &side_mons);
+    check("yarn glides across shared seam along bottom bezel", (cx7 - 1915.0).abs() < 1e-6 && (cy7 - 1060.0).abs() < 1e-6 && cvx7 > 0.0 && cvy7 < 0.0, &mut ok);
     // monitor_rects returns valid display rectangles
     let live_mons = crate::platform::monitor_rects();
     check("monitor_rects non-empty valid rects", !live_mons.is_empty() && live_mons.iter().all(|rc| rc.right > rc.left && rc.bottom > rc.top), &mut ok);

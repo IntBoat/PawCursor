@@ -43,10 +43,16 @@ pub fn clamp_to_monitors(
     for &(l, t, rgt, b) in monitors {
         let qx = x.clamp(l, (rgt - 1.0).max(l));
         let qy = y.clamp(t, (b - 1.0).max(t));
-        let mut pl = if covers(l - 1.0, qy) { l } else { l + r };
-        let mut pr = if covers(rgt + 1.0, qy) { rgt } else { rgt - r };
-        let mut pt = if covers(qx, t - 1.0) { t } else { t + r };
-        let mut pb = if covers(qx, b + 1.0) { b } else { b - r };
+        let x0 = (qx - r).max(l);
+        let x1 = (qx + r).min(rgt);
+        let y0 = (qy - r).max(t);
+        let y1 = (qy + r).min(b);
+        let shared_y = |px: f64| covers(px, y0) && covers(px, qy) && covers(px, (y1 - 1e-6).max(y0));
+        let shared_x = |py: f64| covers(x0, py) && covers(qx, py) && covers((x1 - 1e-6).max(x0), py);
+        let mut pl = if shared_y(l - 1.0) { l } else { l + r };
+        let mut pr = if shared_y(rgt + 1.0) { rgt } else { rgt - r };
+        let mut pt = if shared_x(t - 1.0) { t } else { t + r };
+        let mut pb = if shared_x(b + 1.0) { b } else { b - r };
         if pl > pr {
             let mid = (l + rgt) * 0.5;
             pl = mid;

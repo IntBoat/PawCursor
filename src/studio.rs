@@ -256,6 +256,7 @@ struct SliderState {
     hi: i32,
     pos: i32,
     dragging: bool,
+    changed: bool,
 }
 
 thread_local! {
@@ -372,7 +373,7 @@ fn slider_get(hwnd: HWND) -> SliderState {
             .iter()
             .copied()
             .find(|st| st.hwnd == key)
-            .unwrap_or(SliderState { hwnd: key, lo: 0, hi: 100, pos: 0, dragging: false })
+            .unwrap_or(SliderState { hwnd: key, lo: 0, hi: 100, pos: 0, dragging: false, changed: false })
     })
 }
 
@@ -384,7 +385,7 @@ fn slider_update(hwnd: HWND, f: impl FnOnce(&mut SliderState)) -> SliderState {
             f(st);
             *st
         } else {
-            let mut st = SliderState { hwnd: key, lo: 0, hi: 100, pos: 0, dragging: false };
+            let mut st = SliderState { hwnd: key, lo: 0, hi: 100, pos: 0, dragging: false, changed: false };
             f(&mut st);
             list.push(st);
             st
@@ -875,11 +876,14 @@ fn render_thumb_with(renderer: &mut Renderer, style: &Style) -> Option<Dib> {
     let scale = side as f32 / 168.0;
     let w = (CANVAS_W * scale).ceil() as u32;
     let h = (CANVAS_H * scale).ceil() as u32;
-    if style.animal == Animal::Picture {
-        renderer.draw_sticker(style, anim.pose, -1.5, w, h, scale);
+    let drawn = if style.animal == Animal::Picture {
+        renderer.draw_sticker(style, anim.pose, -1.5, w, h, scale)
     } else {
         let rig = build_rig(anim.pose, style, anim.heading, anim.eyes(), -1.0, 0.0, 0.0);
-        renderer.draw(&rig.prims, &rig.u, w, h, scale);
+        renderer.draw(&rig.prims, &rig.u, w, h, scale)
+    };
+    if !drawn {
+        return None;
     }
     let src = renderer.pixels();
     let (rw, rh) = renderer.pixel_size();
@@ -917,11 +921,14 @@ fn render_badge_with(renderer: &mut Renderer, style: &Style) {
     let scale = side as f32 / face;
     let w = (CANVAS_W * scale).ceil() as u32;
     let h = (CANVAS_H * scale).ceil() as u32;
-    if style.animal == Animal::Picture {
-        renderer.draw_sticker(style, anim.pose, -1.5, w, h, scale);
+    let drawn = if style.animal == Animal::Picture {
+        renderer.draw_sticker(style, anim.pose, -1.5, w, h, scale)
     } else {
         let rig = build_rig(anim.pose, style, anim.heading, anim.eyes(), -1.0, 0.0, 0.0);
-        renderer.draw(&rig.prims, &rig.u, w, h, scale);
+        renderer.draw(&rig.prims, &rig.u, w, h, scale)
+    };
+    if !drawn {
+        return;
     }
     unsafe {
         let hdc = GetDC(None);
@@ -1053,12 +1060,21 @@ unsafe extern "system" fn slider_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let _ = GetClientRect(hwnd, &mut rc);
                 let (l, r, _, _) = slider_track_bounds(rc);
                 let x = (lp.0 as usize & 0xffff) as u16 as i16 as i32;
+                let mut moved = false;
                 slider_update(hwnd, |st| {
+                    let next = slider_value_from_x(x, l, r, st.lo, st.hi);
                     st.dragging = true;
-                    st.pos = slider_value_from_x(x, l, r, st.lo, st.hi);
+                    st.changed = false;
+                    if next != st.pos {
+                        st.pos = next;
+                        st.changed = true;
+                        moved = true;
+                    }
                 });
-                let _ = InvalidateRect(Some(hwnd), None, false);
-                notify_slider(hwnd, SB_THUMBTRACK.0 as u32);
+                if moved {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    notify_slider(hwnd, SB_THUMBTRACK.0 as u32);
+                }
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
@@ -1070,7 +1086,10 @@ unsafe extern "system" fn slider_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let x = (lp.0 as usize & 0xffff) as u16 as i16 as i32;
                 let next = slider_value_from_x(x, l, r, st.lo, st.hi);
                 if next != st.pos {
-                    slider_update(hwnd, |s| s.pos = next);
+                    slider_update(hwnd, |s| {
+                        s.pos = next;
+                        s.changed = true;
+                    });
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     notify_slider(hwnd, SB_THUMBTRACK.0 as u32);
                 }
@@ -1084,27 +1103,34 @@ unsafe extern "system" fn slider_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let (l, r, _, _) = slider_track_bounds(rc);
                 let x = (lp.0 as usize & 0xffff) as u16 as i16 as i32;
                 let next = slider_value_from_x(x, l, r, st.lo, st.hi);
+                let moved = next != st.pos;
+                let was_changed = st.changed || moved;
                 slider_update(hwnd, |s| {
                     s.dragging = false;
+                    s.changed = false;
                     s.pos = next;
                 });
-                if next != st.pos {
+                if moved {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 let _ = ReleaseCapture();
-                notify_slider(hwnd, SB_ENDSCROLL.0 as u32);
+                if was_changed {
+                    notify_slider(hwnd, SB_ENDSCROLL.0 as u32);
+                }
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
                 let key = hwnd.0 as isize;
-                let was_dragging = SLIDERS.with(|s| {
+                let should_end = SLIDERS.with(|s| {
                     if let Some(st) = s.borrow_mut().iter_mut().find(|st| st.hwnd == key) {
-                        std::mem::replace(&mut st.dragging, false)
+                        let was_dragging = std::mem::replace(&mut st.dragging, false);
+                        let was_changed = std::mem::replace(&mut st.changed, false);
+                        was_dragging && was_changed
                     } else {
                         false
                     }
                 });
-                if was_dragging {
+                if should_end {
                     notify_slider(hwnd, SB_ENDSCROLL.0 as u32);
                 }
                 LRESULT(0)
@@ -2080,17 +2106,25 @@ pub fn tick(dt: f32, model: &Model) {
         let scale = px(436) as f32 / CANVAS_W;
         let w = (CANVAS_W * scale).ceil() as u32;
         let h = (CANVAS_H * scale).ceil() as u32;
-        if style.animal == Animal::Picture {
-            p.renderer.draw_sticker(style, p.anim.pose, p.anim.heading + p.anim.spin(), w, h, scale);
-            p.renderer.draw_fx(p.anim.act, p.anim.t, p.anim.time, glam::Vec2::new(ORIGIN_U.x, ORIGIN_U.y + 52.0), &style.accent, scale);
-            p.lines.clear();
+        let drawn = if style.animal == Animal::Picture {
+            let ok = p.renderer.draw_sticker(style, p.anim.pose, p.anim.heading + p.anim.spin(), w, h, scale);
+            if ok {
+                p.renderer.draw_fx(p.anim.act, p.anim.t, p.anim.time, glam::Vec2::new(ORIGIN_U.x, ORIGIN_U.y + 52.0), &style.accent, scale);
+                p.lines.clear();
+            }
+            ok
         } else {
             let spinner = if p.anim.act == Act::Loading { frac(p.anim.time * 1.1) } else { -1.0 };
             let rig = build_rig(p.anim.pose, style, p.anim.heading + p.anim.spin(), p.anim.eyes(), spinner, p.anim.time, 0.0);
-            p.renderer.draw(&rig.prims, &rig.u, w, h, scale);
-            p.renderer.draw_fx(p.anim.act, p.anim.t, p.anim.time, glam::Vec2::new(rig.u.head_c[0], rig.u.head_c[1]), &style.accent, scale);
-            p.lines = rig.bones;
+            let ok = p.renderer.draw(&rig.prims, &rig.u, w, h, scale);
+            if ok {
+                p.renderer.draw_fx(p.anim.act, p.anim.t, p.anim.time, glam::Vec2::new(rig.u.head_c[0], rig.u.head_c[1]), &style.accent, scale);
+                p.lines = rig.bones;
+            }
+            ok
+        };
+        if drawn {
+            unsafe { let _ = InvalidateRect(Some(p.hwnd), None, false); }
         }
-        unsafe { let _ = InvalidateRect(Some(p.hwnd), None, false); }
     });
 }
