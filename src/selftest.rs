@@ -525,6 +525,62 @@ pub fn run() -> bool {
         &mut ok,
     );
 
+    // Pointer mode state machine restores Normal whenever disabled, Studio open, or menu open
+    check(
+        "desired_pointer_mode respects safety guards",
+        crate::platform::desired_pointer_mode(true, true, false, false, false) == crate::platform::PointerMode::Hidden
+            && crate::platform::desired_pointer_mode(true, true, true, false, false) == crate::platform::PointerMode::Dot
+            && crate::platform::desired_pointer_mode(true, false, true, false, false) == crate::platform::PointerMode::Normal
+            && crate::platform::desired_pointer_mode(false, true, true, false, false) == crate::platform::PointerMode::Normal
+            && crate::platform::desired_pointer_mode(true, true, true, true, false) == crate::platform::PointerMode::Normal
+            && crate::platform::desired_pointer_mode(true, true, true, false, true) == crate::platform::PointerMode::Normal,
+        &mut ok,
+    );
+
+    // Cursor bitmap pixels, handle creation/destruction, and guard drop safety (no SetSystemCursor)
+    let (hidden_px, hidden_mask) = crate::platform::dot_cursor_pixels(false);
+    let (dot_px, dot_mask) = crate::platform::dot_cursor_pixels(true);
+    let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 32 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let mask_bit = |m: &[u8], x: usize, y: usize| -> bool {
+        (m[y * 4 + x / 8] & (0x80 >> (x & 7))) != 0
+    };
+    let center = px_at(&dot_px, 16, 16);
+    let halo = px_at(&dot_px, 16, 11);
+    let corner = px_at(&dot_px, 0, 0);
+    let handles_ok = match (crate::platform::create_dot_cursor(false), crate::platform::create_dot_cursor(true)) {
+        (Some(h_hidden), Some(h_dot)) => unsafe {
+            let valid = !h_hidden.0.is_null() && !h_dot.0.is_null();
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyCursor(h_hidden);
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyCursor(h_dot);
+            valid
+        },
+        (h1, h2) => unsafe {
+            if let Some(h) = h1 { let _ = windows::Win32::UI::WindowsAndMessaging::DestroyCursor(h); }
+            if let Some(h) = h2 { let _ = windows::Win32::UI::WindowsAndMessaging::DestroyCursor(h); }
+            false
+        },
+    };
+    {
+        let mut guard = crate::platform::SystemCursorGuard::new();
+        guard.sync(crate::platform::PointerMode::Normal);
+        guard.restore();
+    }
+    check(
+        "dot cursor bitmap & guard drop safety",
+        hidden_px.iter().all(|&b| b == 0)
+            && hidden_mask.iter().all(|&b| b == 0xFF)
+            && center[3] == 255 && center[0] < 64 && center[1] < 64 && center[2] < 64
+            && halo[3] > 180 && halo[0] > 180 && halo[1] > 180 && halo[2] > 180
+            && corner == [0, 0, 0, 0]
+            && !mask_bit(&dot_mask, 16, 16)
+            && mask_bit(&dot_mask, 0, 0)
+            && handles_ok,
+        &mut ok,
+    );
+
     println!("RESULT {}", if ok { "PASS" } else { "FAIL" });
     ok
 }

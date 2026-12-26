@@ -30,7 +30,7 @@ use windows::Win32::{
     },
     UI::WindowsAndMessaging::{
         DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-        SetCursor, TranslateMessage,
+        TranslateMessage,
     },
 };
 
@@ -68,6 +68,7 @@ struct App {
     renderer: Renderer,
     overlay: Overlay,
     yarn: yarn::Yarn,
+    cursor_guard: platform::SystemCursorGuard,
     _hooks: platform::Hooks,
     scale: f64,
     freq: i64,
@@ -132,6 +133,7 @@ impl App {
             renderer,
             overlay: Overlay::new(),
             yarn: yarn::Yarn::new(),
+            cursor_guard: platform::SystemCursorGuard::new(),
             _hooks: platform::Hooks::install(),
             scale,
             freq,
@@ -205,6 +207,13 @@ impl App {
         if !self.model.settings.enabled {
             self.overlay.show(false);
             self.overlay.hide_bubble();
+            self.cursor_guard.sync(platform::desired_pointer_mode(
+                false,
+                self.model.settings.hide_pointer,
+                self.model.settings.show_dot,
+                studio::is_open(),
+                MENU_OPEN.load(Ordering::Relaxed),
+            ));
             let _ = platform::take_counts();
             let _ = platform::take_volume_keys();
             if !modal && self.model.dirty && self.last_save.elapsed() > Duration::from_secs(1) {
@@ -421,9 +430,13 @@ impl App {
                 self.last_draw_rect = rect;
                 self.last_draw_act = act;
             }
-            if self.model.settings.hide_pointer && !studio::is_open() && !MENU_OPEN.load(Ordering::Relaxed) {
-                unsafe { let _ = SetCursor(None); }
-            }
+            self.cursor_guard.sync(platform::desired_pointer_mode(
+                self.model.settings.enabled,
+                self.model.settings.hide_pointer,
+                self.model.settings.show_dot,
+                studio::is_open(),
+                MENU_OPEN.load(Ordering::Relaxed),
+            ));
         }
         if !modal && self.model.dirty && self.last_save.elapsed() > Duration::from_secs(1) {
             self.model.save();

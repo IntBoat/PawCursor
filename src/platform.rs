@@ -21,7 +21,11 @@ use windows::Win32::{
         CreateMutexW, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
         THREAD_PRIORITY_ABOVE_NORMAL,
     },
-    Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+    Graphics::Gdi::{
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, ClientToScreen, CreateBitmap, CreateDIBSection,
+        DIB_RGB_COLORS, DeleteObject, GetDC, GetMonitorInfoW, HGDIOBJ, MonitorFromPoint,
+        ReleaseDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    },
     UI::HiDpi::{
         GetDpiForMonitor, SetProcessDpiAwarenessContext, MDT_EFFECTIVE_DPI,
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -29,10 +33,12 @@ use windows::Win32::{
     UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON},
     UI::Accessibility::{AccessibleObjectFromWindow, IAccessible},
     UI::WindowsAndMessaging::{
-        CallNextHookEx, FindWindowW, GetCursorInfo, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-        GetMessageW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, GWL_EXSTYLE, IsIconic,
+        CallNextHookEx, CreateIconIndirect, DestroyCursor, FindWindowW, GetCursorInfo,
+        GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongW,
+        GetWindowRect, GetWindowThreadProcessId, GWL_EXSTYLE, HCURSOR, ICONINFO, IsIconic,
         LoadCursorW, PeekMessageW, PostMessageW, PostThreadMessageW, CURSORINFO, GUITHREADINFO,
-        MSG, OBJID_CARET, PM_NOREMOVE, IDC_APPSTARTING, IDC_WAIT, SetWindowsHookExW,
+        MSG, OBJID_CARET, OCR_NORMAL, PM_NOREMOVE, IDC_APPSTARTING, IDC_WAIT, SPIF_SENDCHANGE,
+        SPI_SETCURSORS, SetSystemCursor, SetWindowsHookExW, SystemParametersInfoW,
         UnhookWindowsHookEx, WM_COMMAND, WM_QUIT, WS_EX_TOOLWINDOW, WH_KEYBOARD_LL, WH_MOUSE_LL,
         WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
         KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT,
@@ -49,6 +55,170 @@ pub static TRACK_KEYS: AtomicBool = AtomicBool::new(false);
 pub static VOL_UP: AtomicI32 = AtomicI32::new(0);
 pub static VOL_DOWN: AtomicI32 = AtomicI32::new(0);
 pub static VOL_MUTE: AtomicI32 = AtomicI32::new(0);
+static CURSOR_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PointerMode {
+    Normal,
+    Hidden,
+    Dot,
+}
+
+pub fn desired_pointer_mode(
+    enabled: bool,
+    hide_pointer: bool,
+    show_dot: bool,
+    studio_open: bool,
+    menu_open: bool,
+) -> PointerMode {
+    if !enabled || !hide_pointer || studio_open || menu_open {
+        PointerMode::Normal
+    } else if show_dot {
+        PointerMode::Dot
+    } else {
+        PointerMode::Hidden
+    }
+}
+
+/// Builds premultiplied BGRA pixel data and a 1-bpp AND mask for a 32x32 cursor.
+/// When `dot` is false all pixels are transparent with mask `0xFF`.
+/// When `dot` is true draws a 3.5px dark core with a 1.5px white halo centered at `(16, 16)`.
+pub fn dot_cursor_pixels(dot: bool) -> ([u8; 32 * 32 * 4], [u8; 32 * 4]) {
+    let mut px = [0u8; 32 * 32 * 4];
+    let mut mask = [0xFFu8; 32 * 4];
+    if !dot {
+        return (px, mask);
+    }
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let d = (x as f32 + 0.5 - 16.0).hypot(y as f32 + 0.5 - 16.0);
+            let outer_a = (5.0 + 0.5 - d).clamp(0.0, 1.0);
+            if outer_a <= 0.0 {
+                continue;
+            }
+            let core_a = (3.5 + 0.5 - d).clamp(0.0, 1.0);
+            let r = 255.0 * (1.0 - core_a) + 28.0 * core_a;
+            let g = 255.0 * (1.0 - core_a) + 28.0 * core_a;
+            let b = 255.0 * (1.0 - core_a) + 32.0 * core_a;
+            let i = (y * 32 + x) * 4;
+            px[i] = (b * outer_a).round() as u8;
+            px[i + 1] = (g * outer_a).round() as u8;
+            px[i + 2] = (r * outer_a).round() as u8;
+            px[i + 3] = (255.0 * outer_a).round() as u8;
+            mask[y * 4 + x / 8] &= !(0x80 >> (x & 7));
+        }
+    }
+    (px, mask)
+}
+
+pub fn create_dot_cursor(dot: bool) -> Option<HCURSOR> {
+    let (px, mask) = dot_cursor_pixels(dot);
+    unsafe {
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 32,
+                biHeight: -32,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hdc = GetDC(None);
+        let color = CreateDIBSection(Some(hdc), &bi, DIB_RGB_COLORS, &mut bits, None, 0);
+        let _ = ReleaseDC(None, hdc);
+        let Ok(color) = color else {
+            return None;
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(color.0));
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u8, px.len());
+        let mask_bmp = CreateBitmap(32, 32, 1, 1, Some(mask.as_ptr().cast()));
+        if mask_bmp.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(color.0));
+            return None;
+        }
+        let ii = ICONINFO {
+            fIcon: false.into(),
+            xHotspot: 16,
+            yHotspot: 16,
+            hbmMask: mask_bmp,
+            hbmColor: color,
+        };
+        let icon = CreateIconIndirect(&ii);
+        let _ = DeleteObject(HGDIOBJ(color.0));
+        let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
+        icon.ok().filter(|h| !h.0.is_null()).map(|h| HCURSOR(h.0))
+    }
+}
+
+/// Restores Windows default system cursors if this process has overridden `OCR_NORMAL`.
+pub fn restore_system_cursors() {
+    if !CURSOR_OVERRIDDEN.load(Ordering::Acquire) {
+        return;
+    }
+    let ok = unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, None, SPIF_SENDCHANGE).is_ok() };
+    if ok {
+        CURSOR_OVERRIDDEN.store(false, Ordering::Release);
+    }
+}
+
+pub struct SystemCursorGuard {
+    active: PointerMode,
+}
+
+impl SystemCursorGuard {
+    pub fn new() -> Self {
+        Self { active: PointerMode::Normal }
+    }
+
+    pub fn sync(&mut self, mode: PointerMode) {
+        if self.active != PointerMode::Normal && !CURSOR_OVERRIDDEN.load(Ordering::Acquire) {
+            self.active = PointerMode::Normal;
+        }
+        if mode == self.active {
+            return;
+        }
+        if mode == PointerMode::Normal {
+            self.restore();
+            return;
+        }
+        let Some(hcursor) = create_dot_cursor(mode == PointerMode::Dot) else {
+            return;
+        };
+        // SetSystemCursor takes ownership of hcursor on success; destroy only on failure.
+        let ok = unsafe { SetSystemCursor(hcursor, OCR_NORMAL).is_ok() };
+        if ok {
+            CURSOR_OVERRIDDEN.store(true, Ordering::Release);
+            self.active = mode;
+        } else {
+            unsafe { let _ = DestroyCursor(hcursor); }
+        }
+    }
+
+    pub fn restore(&mut self) {
+        if self.active == PointerMode::Normal && !CURSOR_OVERRIDDEN.load(Ordering::Acquire) {
+            return;
+        }
+        restore_system_cursors();
+        if !CURSOR_OVERRIDDEN.load(Ordering::Acquire) {
+            self.active = PointerMode::Normal;
+        }
+    }
+}
+
+impl Drop for SystemCursorGuard {
+    fn drop(&mut self) {
+        if self.active != PointerMode::Normal {
+            self.restore();
+        }
+    }
+}
 
 struct ComGuard(bool);
 impl Drop for ComGuard {

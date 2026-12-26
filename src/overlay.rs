@@ -187,6 +187,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     MENU_OPEN.store(true, Ordering::Relaxed);
+                    crate::platform::restore_system_cursors();
                     let _ = SetTimer(Some(hwnd), TIMER_MODAL, 16, None);
                     let _ = TrackPopupMenu(menu, TPM_RIGHTALIGN, pt.x, pt.y, None, hwnd, None);
                     let _ = KillTimer(Some(hwnd), TIMER_MODAL);
@@ -195,6 +196,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     let _ = DestroyMenu(menu);
                 }
                 LRESULT(0)
+            }
+            WM_QUERYENDSESSION => {
+                crate::platform::restore_system_cursors();
+                DefWindowProcW(hwnd, msg, w, l)
+            }
+            WM_ENDSESSION => {
+                if w.0 != 0 {
+                    crate::platform::restore_system_cursors();
+                }
+                DefWindowProcW(hwnd, msg, w, l)
             }
             WM_DESTROY => {
                 PostQuitMessage(0);
