@@ -327,6 +327,46 @@ pub fn run() -> bool {
     }
     check("dedicated hook thread lifecycle", true, &mut ok);
 
+    // Typing-key filter excludes volume, media, function, modifier, and nav keys while accepting letters/digits
+    check(
+        "typing_key excludes volume/media/fn keys",
+        !crate::platform::is_typing_key(0xAD) // VK_VOLUME_MUTE
+            && !crate::platform::is_typing_key(0xAE) // VK_VOLUME_DOWN
+            && !crate::platform::is_typing_key(0xAF) // VK_VOLUME_UP
+            && !crate::platform::is_typing_key(0xA6) // VK_BROWSER_BACK
+            && !crate::platform::is_typing_key(0xB3) // VK_MEDIA_PLAY_PAUSE
+            && !crate::platform::is_typing_key(0x74) // VK_F5
+            && !crate::platform::is_typing_key(0x10) // VK_SHIFT
+            && !crate::platform::is_typing_key(0x13) // VK_PAUSE
+            && !crate::platform::is_typing_key(0x24) // VK_HOME
+            && !crate::platform::is_typing_key(0x2C) // VK_SNAPSHOT
+            && !crate::platform::is_typing_key(0x2E) // VK_DELETE
+            && !crate::platform::is_typing_key(0x5B) // VK_LWIN
+            && crate::platform::is_typing_key(0x41) // 'A'
+            && crate::platform::is_typing_key(0x31) // '1'
+            && crate::platform::is_typing_key(0x20), // Space
+        &mut ok,
+    );
+    // WASAPI volume_state returns valid range when an audio endpoint exists (and hits cache on 2nd call)
+    let vol = crate::platform::volume_state();
+    let vol2 = crate::platform::volume_state();
+    println!("INFO volume_state={vol:?}");
+    let vol_ok = match (vol, vol2) {
+        (Some((v1, _muted1)), Some((v2, _muted2))) => {
+            (0.0..=1.0).contains(&v1) && (0.0..=1.0).contains(&v2)
+        }
+        (None, None) => true, // graceful degradation on headless machines without audio device
+        _ => false,
+    };
+    check("volume_state valid or graceful none", vol_ok, &mut ok);
+    check(
+        "volume_level matches volume_state",
+        crate::platform::volume_level().is_some() == vol.is_some(),
+        &mut ok,
+    );
+    let (vu, vd, vm) = crate::platform::take_volume_keys();
+    check("take_volume_keys drains cleanly", vu == 0 && vd == 0 && vm == 0, &mut ok);
+
     println!("RESULT {}", if ok { "PASS" } else { "FAIL" });
     ok
 }

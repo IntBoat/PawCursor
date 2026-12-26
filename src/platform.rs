@@ -5,9 +5,12 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread::JoinHandle;
 use windows::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM},
-    Media::Audio::{IMMDevice, IMMDeviceEnumerator, eConsole, eRender},
+    Media::Audio::{IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender},
     Media::Audio::Endpoints::IAudioEndpointVolume,
-    System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
+    System::Com::{
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        CoUninitialize,
+    },
     System::LibraryLoader::GetModuleHandleW,
     System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_BINARY,
@@ -43,6 +46,9 @@ pub static OTHER_CLICKS: AtomicI32 = AtomicI32::new(0);
 pub static SCROLL: AtomicI32 = AtomicI32::new(0);
 pub static KEYS: AtomicI32 = AtomicI32::new(0);
 pub static TRACK_KEYS: AtomicBool = AtomicBool::new(false);
+pub static VOL_UP: AtomicI32 = AtomicI32::new(0);
+pub static VOL_DOWN: AtomicI32 = AtomicI32::new(0);
+pub static VOL_MUTE: AtomicI32 = AtomicI32::new(0);
 
 struct ComGuard(bool);
 impl Drop for ComGuard {
@@ -92,8 +98,26 @@ unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
+/// Returns true if the virtual-key code represents a typing key (excludes modifiers,
+/// function keys, navigation/system keys, and media/browser/volume keys).
+pub fn is_typing_key(vk: u32) -> bool {
+    !matches!(
+        vk,
+        0x10..=0x12
+            | 0x13
+            | 0x14
+            | 0x1B
+            | 0x21..=0x2E
+            | 0x5B..=0x5D
+            | 0x70..=0x87
+            | 0x90..=0x91
+            | 0xA0..=0xA5
+            | 0xA6..=0xB7
+    )
+}
+
 fn typing_key(vk: u32) -> bool {
-    if matches!(vk, 0x10 | 0x11 | 0x12 | 0x14 | 0x1B | 0x5B | 0x5C | 0x90 | 0x91 | 0xA0..=0xA5) {
+    if !is_typing_key(vk) {
         return false;
     }
     unsafe {
@@ -105,10 +129,16 @@ fn typing_key(vk: u32) -> bool {
 }
 
 unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code >= 0 && TRACK_KEYS.load(Ordering::Relaxed) {
+    if code >= 0 && matches!(w.0 as u32, 0x100 | 0x104) {
         let k = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
-        if matches!(w.0 as u32, 0x100 | 0x104) && typing_key(k.vkCode) {
-            KEYS.fetch_add(1, Ordering::Relaxed);
+        match k.vkCode {
+            0xAF => { VOL_UP.fetch_add(1, Ordering::Relaxed); }
+            0xAE => { VOL_DOWN.fetch_add(1, Ordering::Relaxed); }
+            0xAD => { VOL_MUTE.fetch_add(1, Ordering::Relaxed); }
+            vk if TRACK_KEYS.load(Ordering::Relaxed) && typing_key(vk) => {
+                KEYS.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
         }
     }
     unsafe { CallNextHookEx(None, code, w, l) }
@@ -398,29 +428,71 @@ pub fn take_counts() -> (i32, i32, i32, i32, i32) {
     )
 }
 
+/// Drains and returns `(vol_up, vol_down, vol_mute)` key-down counts captured by the keyboard hook.
+pub fn take_volume_keys() -> (i32, i32, i32) {
+    (
+        VOL_UP.swap(0, Ordering::Relaxed),
+        VOL_DOWN.swap(0, Ordering::Relaxed),
+        VOL_MUTE.swap(0, Ordering::Relaxed),
+    )
+}
+
+struct VolumeCache {
+    enumerator: IMMDeviceEnumerator,
+    endpoint: Option<(String, IAudioEndpointVolume)>,
+}
+
 thread_local! {
-    static VOL_EP: std::cell::RefCell<Option<IAudioEndpointVolume>> = const { std::cell::RefCell::new(None) };
+    static VOL_CACHE: std::cell::RefCell<Option<VolumeCache>> = const { std::cell::RefCell::new(None) };
+}
+
+fn device_id_string(device: &IMMDevice) -> Option<String> {
+    unsafe {
+        let raw = device.GetId().ok()?;
+        let s = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0.cast()));
+        s
+    }
+}
+
+/// Returns `(scalar_0_to_1, muted)` from the current default `eRender`/`eConsole` audio endpoint,
+/// refreshing the cached endpoint whenever the default device ID changes.
+pub fn volume_state() -> Option<(f32, bool)> {
+    ensure_com_init();
+    VOL_CACHE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            let enumerator: IMMDeviceEnumerator =
+                unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
+            *guard = Some(VolumeCache { enumerator, endpoint: None });
+        }
+        let cache = guard.as_mut()?;
+        let Ok(device) = (unsafe { cache.enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }) else {
+            *guard = None;
+            return None;
+        };
+        let id = device_id_string(&device)?;
+        let need_activate = cache.endpoint.as_ref().is_none_or(|(cached_id, _)| cached_id != &id);
+        if need_activate {
+            let vol: IAudioEndpointVolume =
+                unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }.ok()?;
+            cache.endpoint = Some((id, vol));
+        }
+        let ep = &cache.endpoint.as_ref()?.1;
+        let Ok(scalar) = (unsafe { ep.GetMasterVolumeLevelScalar() }) else {
+            cache.endpoint = None;
+            return None;
+        };
+        let Ok(muted) = (unsafe { ep.GetMute() }) else {
+            cache.endpoint = None;
+            return None;
+        };
+        Some((scalar, muted.as_bool()))
+    })
 }
 
 pub fn volume_level() -> Option<f32> {
-    VOL_EP.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        if let Some(ep) = guard.as_ref() {
-            if let Ok(v) = unsafe { ep.GetMasterVolumeLevelScalar() } {
-                return Some(v);
-            }
-            *guard = None;
-        }
-        ensure_com_init();
-        unsafe {
-            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&IMMDeviceEnumerator::IID, None, CLSCTX_ALL).ok()?;
-            let device: IMMDevice = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
-            let vol: IAudioEndpointVolume = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
-            let scalar = vol.GetMasterVolumeLevelScalar().ok()?;
-            *guard = Some(vol);
-            Some(scalar)
-        }
-    })
+    volume_state().map(|(v, _)| v)
 }
 
 pub fn parse_run_path(raw: &str) -> &str {
