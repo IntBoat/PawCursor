@@ -468,6 +468,15 @@ pub fn run() -> bool {
         &mut ok,
     );
 
+    // Custom slider coordinate-to-value mapping
+    check(
+        "slider_value_from_x clamps and interpolates",
+        crate::studio::slider_value_from_x(0, 10, 110, 50, 150) == 50
+            && crate::studio::slider_value_from_x(60, 10, 110, 50, 150) == 100
+            && crate::studio::slider_value_from_x(200, 10, 110, 50, 150) == 150,
+        &mut ok,
+    );
+
     println!("RESULT {}", if ok { "PASS" } else { "FAIL" });
     ok
 }
